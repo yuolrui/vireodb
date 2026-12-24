@@ -1,0 +1,328 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "vireodb.h"
+#include "vireo_os.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static void rm_tree(const char *path) {
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", path);
+    int ignored = system(cmd);
+    (void)ignored;
+}
+
+static void test_version_and_errors(void) {
+    assert(strcmp(vireo_version(), "0.3.0") == 0);
+    assert(strstr(vireo_strerror(VIREO_ERR_AUTH_FAILED), "auth") != NULL);
+
+    /* Ensure VIREO_OPEN_ENCRYPTED without a key fails explicitly. */
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE | VIREO_OPEN_ENCRYPTED;
+    vireo_db *db = NULL;
+    assert(vireo_open("/tmp/vireo_s5_enc_nokey", &cfg, &db) == VIREO_ERR_INVALID_ARG);
+    printf("[PASS] version, error strings, encrypted open key-required guard\n");
+}
+
+static int file_contains_bytes(const char *path, const uint8_t *needle, size_t nlen) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    if (sz <= 0 || (size_t)sz < nlen) { fclose(fp); return 0; }
+    fseek(fp, 0, SEEK_SET);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(fp); return 0; }
+    size_t got = fread(buf, 1, (size_t)sz, fp);
+    fclose(fp);
+    int found = 0;
+    for (size_t i = 0; i + nlen <= got; i++) {
+        if (memcmp(buf + i, needle, nlen) == 0) { found = 1; break; }
+    }
+    free(buf);
+    return found;
+}
+
+static void test_encrypted_db_end_to_end(void) {
+    const char *dir = "/tmp/vireo_s5_enc_db";
+    rm_tree(dir);
+
+    const char *secret_msg = "TOP_SECRET_AUDIT_MARKER_9876543210";
+    vireo_key_t key;
+    key.key_id = 7u;
+    for (int i = 0; i < 32; i++) key.bytes[i] = (uint8_t)(0xA5u ^ (uint8_t)i);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE | VIREO_OPEN_ENCRYPTED | VIREO_OPEN_HASH_CHAIN;
+    cfg.sync_mode = VIREO_SYNC_FULL;
+    cfg.has_encryption_key = 1;
+    cfg.encryption_key = key;
+
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+    for (int i = 0; i < 5; i++) {
+        vireo_record_t r;
+        memset(&r, 0, sizeof(r));
+        r.category = "audit";
+        r.level = VIREO_LOG_WARN;
+        r.event_type = 9001u + (uint32_t)i;
+        r.device_id = "enc-gw-01";
+        r.action = "DENY";
+        r.message = secret_msg;
+        assert(vireo_insert(db, &r) == VIREO_OK);
+    }
+    assert(vireo_flush(db, 1) == VIREO_OK);
+
+    vireo_partition_info_t parts[4];
+    size_t pcnt = 0;
+    assert(vireo_list_partitions(db, parts, 4, &pcnt) == VIREO_OK);
+    assert(pcnt == 1);
+    assert(vireo_close(db) == VIREO_OK);
+
+    /* Confirm meta.json contains neither plaintext marker nor raw key bytes. */
+    char meta_path[256];
+    snprintf(meta_path, sizeof(meta_path), "%s/meta.json", dir);
+    assert(!file_contains_bytes(meta_path, key.bytes, 32));
+    assert(!file_contains_bytes(meta_path, (const uint8_t *)secret_msg, strlen(secret_msg)));
+
+    /* Confirm no .vdb or wal-*.log file leaks plaintext marker or raw key bytes. */
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd),
+             "grep -rqa '%s' %s/data %s/wal", secret_msg, dir, dir);
+    assert(system(cmd) != 0);
+
+    /* Upgrade inspection reports encrypted=1 and key_id=7. */
+    vireo_upgrade_report_t rep;
+    assert(vireo_check_upgrade(dir, &rep) == VIREO_OK);
+    assert(rep.is_encrypted == 1 && rep.enc_key_id == 7u && rep.compatible == 1);
+
+    /* Reopen without encryption flag -> must fail auth. */
+    vireo_config_t plain_cfg;
+    vireo_config_init(&plain_cfg);
+    plain_cfg.open_flags = 0;
+    assert(vireo_open(dir, &plain_cfg, &db) == VIREO_ERR_AUTH_FAILED);
+
+    /* Reopen with wrong key_id -> must fail auth. */
+    vireo_config_t bad_cfg = cfg;
+    bad_cfg.encryption_key.key_id = 8u;
+    assert(vireo_open(dir, &bad_cfg, &db) == VIREO_ERR_AUTH_FAILED);
+
+    /* Reopen with correct key -> transparent decrypt, query, rebuild index, verify hash chain. */
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+    vireo_result_t res;
+    assert(vireo_query_recent(db, "audit", 10, &res) == VIREO_OK);
+    assert(res.count == 5);
+    for (size_t i = 0; i < res.count; i++) {
+        assert(strcmp(res.records[i].message, secret_msg) == 0);
+    }
+    vireo_free_result(&res);
+
+    assert(vireo_rebuild_index(db, 0) == VIREO_OK);
+    uint64_t checked = 0, bad = 0;
+    assert(vireo_verify_integrity(db, 0, &checked, &bad) == VIREO_OK);
+    assert(checked == 5 && bad == 0);
+    assert(vireo_close(db) == VIREO_OK);
+
+    rm_tree(dir);
+    printf("[PASS] VireoGuard transparent block+WAL encryption, no-plaintext check, auth guards, hash chain\n");
+}
+
+static void test_vireo_guard_aead(void) {
+    vireo_key_t key;
+    key.key_id = 42u;
+    for (int i = 0; i < 32; i++) key.bytes[i] = (uint8_t)(i + 1);
+
+    uint8_t nonce[12] = {1,2,3,4,5,6,7,8,9,10,11,12};
+    const uint8_t aad[] = "part=1;blk=0";
+    const uint8_t plain[] = "sensitive firewall audit payload 10.0.0.5 -> DENY";
+
+    uint8_t *cipher = NULL;
+    size_t cipher_len = 0;
+    assert(vireo_guard_encrypt(&key, nonce, aad, sizeof(aad) - 1u,
+                               plain, sizeof(plain) - 1u, &cipher, &cipher_len) == VIREO_OK);
+    assert(cipher != NULL && cipher_len == (sizeof(plain) - 1u) + 48u);
+
+    uint8_t *dec = NULL;
+    size_t dec_len = 0;
+    assert(vireo_guard_decrypt(&key, cipher, cipher_len, aad, sizeof(aad) - 1u,
+                               &dec, &dec_len) == VIREO_OK);
+    assert(dec_len == sizeof(plain) - 1u);
+    assert(memcmp(dec, plain, dec_len) == 0);
+    free(dec);
+
+    /* Tamper with ciphertext -> must fail auth */
+    cipher[20] ^= 0x01u;
+    assert(vireo_guard_decrypt(&key, cipher, cipher_len, aad, sizeof(aad) - 1u,
+                               &dec, &dec_len) == VIREO_ERR_AUTH_FAILED);
+    cipher[20] ^= 0x01u;
+
+    /* Wrong AAD -> must fail auth */
+    assert(vireo_guard_decrypt(&key, cipher, cipher_len, (const uint8_t *)"bad", 3u,
+                               &dec, &dec_len) == VIREO_ERR_AUTH_FAILED);
+
+    /* Wrong key_id -> must fail auth */
+    vireo_key_t bad_key = key;
+    bad_key.key_id = 99u;
+    assert(vireo_guard_decrypt(&bad_key, cipher, cipher_len, aad, sizeof(aad) - 1u,
+                               &dec, &dec_len) == VIREO_ERR_AUTH_FAILED);
+
+    free(cipher);
+
+    uint8_t mac[32];
+    assert(vireo_guard_hmac_sha256(key.bytes, 32, plain, sizeof(plain) - 1u, mac) == VIREO_OK);
+    vireo_guard_zeroize(key.bytes, sizeof(key.bytes));
+    for (int i = 0; i < 32; i++) assert(key.bytes[i] == 0);
+
+    printf("[PASS] VireoGuard ChaCha20+HMAC-SHA256 encrypt/decrypt/tamper/zeroize\n");
+}
+
+static void test_vireo_sync_and_upgrade(void) {
+    const char *src_dir = "/tmp/vireo_s5_src";
+    const char *dst_dir = "/tmp/vireo_s5_dst";
+    const char *meta_bak = "/tmp/vireo_s5_meta_bak";
+    const char *bundle = "/tmp/vireo_s5_delta.vsync";
+    rm_tree(src_dir);
+    rm_tree(dst_dir);
+    rm_tree(meta_bak);
+    unlink(bundle);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE;
+    cfg.sync_mode = VIREO_SYNC_BATCH;
+
+    vireo_db *src = NULL;
+    assert(vireo_open(src_dir, &cfg, &src) == VIREO_OK);
+    for (int i = 1; i <= 10; i++) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "sync event #%d", i);
+        vireo_record_t r;
+        memset(&r, 0, sizeof(r));
+        r.category = "audit";
+        r.level = VIREO_LOG_INFO;
+        r.event_type = 200u + (uint32_t)i;
+        r.device_id = "gw-01";
+        r.action = "ALLOW";
+        r.message = msg;
+        r.idempotency_key = (uint64_t)(1000 + i);
+        assert(vireo_insert(src, &r) == VIREO_OK);
+    }
+    assert(vireo_flush(src, 1) == VIREO_OK);
+
+    /* Backup metadata & check upgrade report */
+    assert(vireo_backup_metadata(src, meta_bak) == VIREO_OK);
+    vireo_upgrade_report_t rep;
+    assert(vireo_check_upgrade(src_dir, &rep) == VIREO_OK);
+    assert(rep.compatible == 1 && rep.needs_migration == 0);
+    assert(rep.partition_count >= 1 && rep.corrupt_manifests == 0);
+
+    /* Export delta bundle with seq > 3 */
+    vireo_sync_stats_t st;
+    assert(vireo_sync_export(src, "audit", 3, bundle, &st) == VIREO_OK);
+    assert(st.exported == 7);
+    assert(vireo_sync_verify(bundle, &st) == VIREO_OK);
+    assert(st.exported == 7);
+    assert(vireo_close(src) == VIREO_OK);
+
+    /* Import into destination DB twice (second time must skip all duplicates) */
+    vireo_db *dst = NULL;
+    assert(vireo_open(dst_dir, &cfg, &dst) == VIREO_OK);
+    assert(vireo_sync_import(dst, bundle, &st) == VIREO_OK);
+    assert(st.imported == 7 && st.skipped_dup == 0 && st.failed == 0);
+
+    assert(vireo_sync_import(dst, bundle, &st) == VIREO_OK);
+    assert(st.imported == 0 && st.skipped_dup == 7 && st.failed == 0);
+    assert(vireo_close(dst) == VIREO_OK);
+
+    /* Corrupt bundle byte -> verify must reject with checksum error */
+    FILE *fp = fopen(bundle, "r+b");
+    assert(fp != NULL);
+    fseek(fp, 70, SEEK_SET);
+    int c = fgetc(fp);
+    fseek(fp, 70, SEEK_SET);
+    fputc(c ^ 0xFF, fp);
+    fclose(fp);
+    assert(vireo_sync_verify(bundle, &st) == VIREO_ERR_CHECKSUM);
+
+    rm_tree(src_dir);
+    rm_tree(dst_dir);
+    rm_tree(meta_bak);
+    unlink(bundle);
+    printf("[PASS] VireoSync export/verify/idempotent import + Upgrade check & metadata backup\n");
+}
+
+static void test_vireo_ipc_uds(void) {
+    const char *db_dir = "/tmp/vireo_s5_ipc_db";
+    const char *sock = "/tmp/vireo_s5_ipc.sock";
+    rm_tree(db_dir);
+    unlink(sock);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE;
+    vireo_db *db = NULL;
+    assert(vireo_open(db_dir, &cfg, &db) == VIREO_OK);
+
+    vireo_ipc_config_t icfg;
+    memset(&icfg, 0, sizeof(icfg));
+    icfg.socket_mode = 0600u;
+    icfg.max_clients = 4u;
+    icfg.max_msg_bytes = 65536u;
+    icfg.restrict_uid = 1;
+    icfg.allowed_uid = (uint32_t)geteuid();
+
+    vireo_ipc_server *srv = NULL;
+    assert(vireo_ipc_server_start(db, sock, &icfg, &srv) == VIREO_OK);
+
+    char ver[32] = {0};
+    assert(vireo_ipc_client_ping(sock, ver, sizeof(ver)) == VIREO_OK);
+    assert(strcmp(ver, "0.3.0") == 0);
+
+    vireo_record_t r;
+    memset(&r, 0, sizeof(r));
+    r.category = "audit";
+    r.level = VIREO_LOG_WARN;
+    r.event_type = 501;
+    r.device_id = "sensor-ipc";
+    r.action = "DENY";
+    r.message = "local ipc write test";
+    uint64_t seq = 0;
+    assert(vireo_ipc_client_insert(sock, &r, &seq) == VIREO_OK);
+    assert(seq >= 1);
+
+    vireo_result_t res;
+    assert(vireo_ipc_client_query_recent(sock, "audit", 5, &res) == VIREO_OK);
+    assert(res.count == 1);
+    assert(strcmp(res.records[0].device_id, "sensor-ipc") == 0);
+    assert(strcmp(res.records[0].message, "local ipc write test") == 0);
+    vireo_free_result(&res);
+
+    vireo_stats_t st;
+    assert(vireo_ipc_client_stats(sock, &st) == VIREO_OK);
+    assert(st.write_count == 1);
+
+    vireo_health_t h;
+    assert(vireo_ipc_client_health(sock, &h) == VIREO_OK);
+    assert(h.status == VIREO_HEALTH_OK);
+
+    assert(vireo_ipc_server_stop(srv) == VIREO_OK);
+    assert(vireo_close(db) == VIREO_OK);
+    rm_tree(db_dir);
+    printf("[PASS] VireoIPC local AF_UNIX server/client + SO_PEERCRED UID guard\n");
+}
+
+int main(void) {
+    test_version_and_errors();
+    test_vireo_guard_aead();
+    test_encrypted_db_end_to_end();
+    test_vireo_sync_and_upgrade();
+    test_vireo_ipc_uds();
+    printf("ALL STAGE 5 TESTS PASSED\n");
+    return 0;
+}

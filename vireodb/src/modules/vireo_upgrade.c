@@ -1,0 +1,133 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "vireo_db.h"
+#include "vireo_manifest.h"
+#include "vireo_os.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int vireo_check_upgrade(const char *db_path, vireo_upgrade_report_t *report) {
+    if (!db_path || !report) return VIREO_ERR_INVALID_ARG;
+    if (!vireo_os_path_is_safe(db_path)) return VIREO_ERR_INVALID_ARG;
+    memset(report, 0, sizeof(*report));
+    report->lib_format_version = VIREO_FORMAT_VERSION;
+
+    vireo_db_meta_t meta;
+    int used_bak = 0;
+    int err = vireo_meta_load(db_path, &meta, &used_bak);
+    if (err != VIREO_OK) {
+        snprintf(report->detail, sizeof(report->detail),
+                 "failed to load meta.json: %s", vireo_strerror(err));
+        return err;
+    }
+
+    report->db_format_version = meta.format_version;
+    report->compatible = (meta.format_version == VIREO_FORMAT_VERSION);
+    report->needs_migration = (meta.format_version < VIREO_FORMAT_VERSION);
+    report->is_encrypted = meta.is_encrypted;
+    report->enc_key_id = meta.enc_key_id;
+
+    uint64_t *ids = NULL;
+    size_t id_count = 0;
+    int idx_bak = 0;
+    err = vireo_manifest_idx_load(db_path, &ids, &id_count, &idx_bak);
+    if (err == VIREO_OK && ids) {
+        for (size_t i = 0; i < id_count; i++) {
+            vireo_part_meta_t pm;
+            int pm_bak = 0;
+            if (vireo_part_meta_load(db_path, ids[i], &pm, &pm_bak) != VIREO_OK) {
+                report->corrupt_manifests++;
+                continue;
+            }
+            if (pm.state != VIREO_PART_DELETED) {
+                report->partition_count++;
+                report->total_bytes += pm.physical_bytes;
+            }
+        }
+        free(ids);
+    } else if (err != VIREO_OK && err != VIREO_ERR_NOT_FOUND) {
+        report->corrupt_manifests++;
+    }
+
+    if (report->compatible) {
+        snprintf(report->detail, sizeof(report->detail),
+                 "compatible format v%u (partitions=%u, corrupt_manifests=%u, encrypted=%d, key_id=%u%s)",
+                 report->db_format_version,
+                 report->partition_count,
+                 report->corrupt_manifests,
+                 report->is_encrypted,
+                 report->enc_key_id,
+                 (used_bak || idx_bak) ? ", backup_used=1" : "");
+    } else if (report->needs_migration) {
+        snprintf(report->detail, sizeof(report->detail),
+                 "migration required from format v%u to v%u",
+                 report->db_format_version, report->lib_format_version);
+    } else {
+        snprintf(report->detail, sizeof(report->detail),
+                 "newer db format v%u unsupported by lib v%u",
+                 report->db_format_version, report->lib_format_version);
+    }
+    return VIREO_OK;
+}
+
+int vireo_backup_metadata(vireo_db *db, const char *dest_dir) {
+    if (!db || !dest_dir || !vireo_os_path_is_safe(dest_dir)) {
+        return VIREO_ERR_INVALID_ARG;
+    }
+
+    char manifest_dir[VIREO_MAX_PATH_LEN];
+    char parts_dir[VIREO_MAX_PATH_LEN];
+    char src[VIREO_MAX_PATH_LEN];
+    char dst[VIREO_MAX_PATH_LEN];
+
+    int err = vireo_os_mkdir_p(dest_dir, db->cfg.dir_mode);
+    if (err != VIREO_OK) return err;
+    err = vireo_os_join_path(manifest_dir, sizeof(manifest_dir), dest_dir, "manifest");
+    if (err != VIREO_OK) return err;
+    err = vireo_os_mkdir_p(manifest_dir, db->cfg.dir_mode);
+    if (err != VIREO_OK) return err;
+    err = vireo_os_join_path(parts_dir, sizeof(parts_dir), manifest_dir, "partitions");
+    if (err != VIREO_OK) return err;
+    err = vireo_os_mkdir_p(parts_dir, db->cfg.dir_mode);
+    if (err != VIREO_OK) return err;
+
+    pthread_rwlock_rdlock(&db->meta_rwlock);
+
+    err = vireo_os_join_path(src, sizeof(src), db->root_dir, "meta.json");
+    if (err == VIREO_OK) err = vireo_os_join_path(dst, sizeof(dst), dest_dir, "meta.json");
+    if (err == VIREO_OK && vireo_os_file_exists(src)) {
+        err = vireo_os_copy_file(src, dst, db->cfg.file_mode);
+    }
+
+    if (err == VIREO_OK) {
+        err = vireo_os_join_path(src, sizeof(src), db->root_dir, "manifest/partitions.idx");
+        if (err == VIREO_OK) err = vireo_os_join_path(dst, sizeof(dst), dest_dir, "manifest/partitions.idx");
+        if (err == VIREO_OK && vireo_os_file_exists(src)) {
+            err = vireo_os_copy_file(src, dst, db->cfg.file_mode);
+        }
+    }
+
+    for (size_t i = 0; err == VIREO_OK && i < db->part_count; i++) {
+        vireo_part_slot_t *s = db->parts[i];
+        if (!s || s->deleted_in_mem || s->meta.state == VIREO_PART_DELETED) continue;
+        char rel[96];
+        snprintf(rel, sizeof(rel), "manifest/partitions/p%06llu.json",
+                 (unsigned long long)s->meta.id);
+        err = vireo_os_join_path(src, sizeof(src), db->root_dir, rel);
+        if (err == VIREO_OK) err = vireo_os_join_path(dst, sizeof(dst), dest_dir, rel);
+        if (err == VIREO_OK && vireo_os_file_exists(src)) {
+            err = vireo_os_copy_file(src, dst, db->cfg.file_mode);
+        }
+    }
+
+    pthread_rwlock_unlock(&db->meta_rwlock);
+
+    if (err == VIREO_OK) {
+        (void)vireo_os_fsync_dir(parts_dir);
+        (void)vireo_os_fsync_dir(manifest_dir);
+        (void)vireo_os_fsync_dir(dest_dir);
+    }
+    return err;
+}

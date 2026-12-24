@@ -1,0 +1,55 @@
+# VireoDB 构建、部署、备份与故障排查手册
+
+## 1. 构建方式
+
+### Make
+
+```bash
+make all       # 构建 libvireodb.a, libvireodb.so, 示例与全部测试
+make test      # 运行单元测试、集成测试、故障注入测试
+make asan      # AddressSanitizer + UBSan 全量回归
+make bench     # 性能基准测试
+```
+
+### CMake
+
+```bash
+cmake -S . -B build-cmake
+cmake --build build-cmake -j
+ctest --test-dir build-cmake --output-on-failure
+```
+
+### 交叉编译示例
+
+```bash
+CC=aarch64-linux-gnu-gcc AR=aarch64-linux-gnu-ar make all
+```
+
+## 2. 嵌入式部署建议
+
+- 将数据库目录放在独立可写分区（推荐权限 `0700`，文件 `0600`）。
+- 128 MB 设备推荐配置：
+  - `max_memory_bytes = 8 * 1024 * 1024`
+  - `page_cache_bytes = 2 * 1024 * 1024`
+  - `write_buffer_bytes = 256 * 1024`
+  - `max_file_bytes = 16 * 1024 * 1024`
+  - `max_open_fds = 16`
+  - `min_free_disk_bytes = 4 * 1024 * 1024`
+  - `sync_mode = VIREO_SYNC_BATCH`（审计关键场景改为 `VIREO_SYNC_FULL`）
+- 定期调用 `vireo_run_maintenance()` 执行限速过期清理与归档，避免在业务高峰期一次性删除大量分区。
+
+## 3. 在线备份与恢复
+
+- 使用 `vireo_backup(db, "/path/to/backup_dir")` 创建一致备份；不要在写入期间直接 `cp -r` 数据目录。
+- 恢复时将备份目录作为新的 `vireo_open()` 路径打开，启动时会自动完成 WAL 重放与完整性校验。
+
+## 4. 故障排查
+
+| 现象 | 排查与处置 |
+| --- | --- |
+| `VIREO_ERR_DISK_FULL` | 查看 `vireo_get_health()` 与 `disk_free_bytes`，调低 `retention_sec` 并执行 `vireo_run_maintenance()` 释放过期分区。 |
+| `degraded_index == 1` | `.idx` 损坏已自动降级为顺序扫描，调用 `vireo_rebuild_index(db, 0)` 重建索引。 |
+| `degraded_corrupt == 1` | 损坏记录/坏块/坏 WAL 帧已隔离跳过，数据仍可读取；查看 `corrupt_records` 指标定位。 |
+| `degraded_clock_rollback == 1` | 设备 NTP/RTC 时钟发生回拨；内部排序由单调 `seq` 保障，过期清理已叠加 `clock_rollback_margin_sec` 保护。 |
+| `VIREO_ERR_LOCK_TIMEOUT` | 检查是否另有进程持有 `locks/vireo.lock`；多进程访问请协调为单写者或使用只读模式打开。 |
+| 严重元数据损坏 | 使用 `VIREO_OPEN_SALVAGE_MODE` 只读抢救模式打开并导出数据。 |
