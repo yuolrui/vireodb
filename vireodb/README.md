@@ -36,6 +36,9 @@ vireodb/
 │       ├── vireo_sync.c       # VireoSync: .vsync 离线增量导出/校验/幂等导入
 │       ├── vireo_upgrade.c    # 升级兼容检查与元数据原子快照备份
 │       └── vireo_ipc.c        # 本机受控 AF_UNIX IPC (权限 + SO_PEERCRED)
+├── tools/
+│   └── vireoctl.c             # CLI 运维、巡检、备份、同步与只读抢救工具
+├── vireodb.pc.in              # pkg-config 模板
 ├── examples/
 │   └── basic_usage.c
 ├── tests/
@@ -52,11 +55,14 @@ vireodb/
 ## 构建与测试
 
 ```bash
-make all       # 构建 libvireodb.a, libvireodb.so, 示例与全部测试
-make test      # 运行单元测试、集成测试、故障注入与 Stage 5 测试
-make asan      # AddressSanitizer + UBSan 全量回归
-make bench     # 性能基准测试
+make all                          # 构建 libvireodb.a, libvireodb.so, vireoctl, 示例与测试
+make test                         # 运行单元测试、集成测试、故障注入与 Stage 5 测试
+make asan                         # AddressSanitizer + UBSan 全量回归
+make bench                        # 性能基准测试
+make install PREFIX=/usr/local    # 安装头文件、静态/动态库、vireoctl 与 vireodb.pc
 ```
+
+加密数据库支持通过 `vireo_rotate_key(db, &new_key)` 在线原子轮换静态加密密钥（覆盖 active、sealed 与 archived 分区并清理旧 WAL 段）。
 
 ## 已知边界
 

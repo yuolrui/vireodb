@@ -317,10 +317,132 @@ static void test_vireo_ipc_uds(void) {
     printf("[PASS] VireoIPC local AF_UNIX server/client + SO_PEERCRED UID guard\n");
 }
 
+static void test_rotate_key(void) {
+    const char *dir = "/tmp/vireo_s5_rotate_db";
+    rm_tree(dir);
+
+    const char *secret_msg = "ROTATE_SECRET_PAYLOAD_1122334455";
+    vireo_key_t old_key;
+    old_key.key_id = 7u;
+    for (int i = 0; i < 32; i++) old_key.bytes[i] = (uint8_t)(0x33u + (uint8_t)i);
+
+    vireo_key_t new_key;
+    new_key.key_id = 12u;
+    for (int i = 0; i < 32; i++) new_key.bytes[i] = (uint8_t)(0xC9u ^ (uint8_t)i);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE | VIREO_OPEN_ENCRYPTED | VIREO_OPEN_HASH_CHAIN;
+    cfg.sync_mode = VIREO_SYNC_FULL;
+    cfg.partition_max_records = 5u;
+    cfg.has_encryption_key = 1;
+    cfg.encryption_key = old_key;
+
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+
+    /* Insert 12 records across 3 partitions (2 sealed + 1 active). */
+    for (int i = 0; i < 12; i++) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s#%d", secret_msg, i);
+        vireo_record_t r;
+        memset(&r, 0, sizeof(r));
+        r.category = "audit";
+        r.level = VIREO_LOG_INFO;
+        r.event_type = 3000u + (uint32_t)i;
+        r.device_id = "rot-gw";
+        r.action = "ALLOW";
+        r.message = msg;
+        assert(vireo_insert(db, &r) == VIREO_OK);
+    }
+    assert(vireo_flush(db, 1) == VIREO_OK);
+
+    vireo_partition_info_t parts[8];
+    size_t pcnt = 0;
+    assert(vireo_list_partitions(db, parts, 8, &pcnt) == VIREO_OK);
+    assert(pcnt >= 3);
+
+    /* Archive the first sealed partition. */
+    uint64_t archived_id = 0;
+    for (size_t i = 0; i < pcnt; i++) {
+        if (parts[i].state == VIREO_PART_SEALED) {
+            archived_id = parts[i].id;
+            break;
+        }
+    }
+    assert(archived_id != 0);
+    assert(vireo_archive_partition(db, archived_id) == VIREO_OK);
+
+    /* Atomically rotate key from key_id=7 to key_id=12. */
+    assert(vireo_rotate_key(db, &new_key) == VIREO_OK);
+
+    /* Verify old WAL segment wal-0001.log was removed during rotation. */
+    char old_wal[256];
+    snprintf(old_wal, sizeof(old_wal), "%s/wal/wal-0001.log", dir);
+    assert(access(old_wal, F_OK) != 0);
+
+    /* Verify in-session query across active + sealed + archived returns all 12 rows. */
+    vireo_query_t q;
+    memset(&q, 0, sizeof(q));
+    q.category = "audit";
+    q.order = VIREO_SORT_ASC;
+    q.limit = 32;
+    q.include_archived = 1;
+    vireo_result_t res;
+    assert(vireo_query(db, &q, &res) == VIREO_OK);
+    assert(res.count == 12);
+    for (size_t i = 0; i < res.count; i++) {
+        assert(strstr(res.records[i].message, secret_msg) != NULL);
+    }
+    vireo_free_result(&res);
+    assert(vireo_close(db) == VIREO_OK);
+
+    /* Confirm metadata records enc_key_id=12 and no raw key bytes leaked. */
+    vireo_upgrade_report_t rep;
+    assert(vireo_check_upgrade(dir, &rep) == VIREO_OK);
+    assert(rep.is_encrypted == 1 && rep.enc_key_id == 12u);
+
+    char meta_path[256];
+    snprintf(meta_path, sizeof(meta_path), "%s/meta.json", dir);
+    assert(!file_contains_bytes(meta_path, old_key.bytes, 32));
+    assert(!file_contains_bytes(meta_path, new_key.bytes, 32));
+
+    /* Confirm no plaintext marker leaked into data/, archive/, or wal/. */
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd),
+             "grep -rqa '%s' %s/data %s/archive %s/wal",
+             secret_msg, dir, dir, dir);
+    assert(system(cmd) != 0);
+
+    /* Reopen with old key -> must be rejected. */
+    assert(vireo_open(dir, &cfg, &db) == VIREO_ERR_AUTH_FAILED);
+
+    /* Reopen with new key -> all 12 records readable and hash chain intact. */
+    cfg.encryption_key = new_key;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+    assert(vireo_query(db, &q, &res) == VIREO_OK);
+    assert(res.count == 12);
+    for (size_t i = 0; i < res.count; i++) {
+        char expected[128];
+        snprintf(expected, sizeof(expected), "%s#%zu", secret_msg, i);
+        assert(strcmp(res.records[i].message, expected) == 0);
+    }
+    vireo_free_result(&res);
+
+    uint64_t checked = 0, bad = 0;
+    assert(vireo_verify_integrity(db, 0, &checked, &bad) == VIREO_OK);
+    assert(checked >= 7 && bad == 0);
+    assert(vireo_close(db) == VIREO_OK);
+
+    rm_tree(dir);
+    printf("[PASS] VireoGuard atomic key rotation across active, sealed & archived partitions\n");
+}
+
 int main(void) {
     test_version_and_errors();
     test_vireo_guard_aead();
     test_encrypted_db_end_to_end();
+    test_rotate_key();
     test_vireo_sync_and_upgrade();
     test_vireo_ipc_uds();
     printf("ALL STAGE 5 TESTS PASSED\n");

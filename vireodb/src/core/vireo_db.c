@@ -1622,3 +1622,163 @@ int vireo_internal_backup(vireo_db *db, const char *dest_dir) {
     vireo_db_unlock_write(db);
     return err;
 }
+
+typedef struct rotate_stage_item {
+    uint64_t part_id;
+    char     staged_path[VIREO_MAX_PATH_LEN];
+    char     target_path[VIREO_MAX_PATH_LEN];
+    char     parent_dir[VIREO_MAX_PATH_LEN];
+    uint64_t new_size;
+    int      is_archived;
+} rotate_stage_item_t;
+
+int vireo_internal_rotate_key(vireo_db *db, const vireo_key_t *new_key) {
+    if (!db || !new_key) return VIREO_ERR_INVALID_ARG;
+    if (db->read_only) return VIREO_ERR_READ_ONLY;
+    if (!db->encrypted) return VIREO_ERR_BAD_STATE;
+
+    int err = vireo_db_lock_write(db);
+    if (err != VIREO_OK) return err;
+
+    /* Flush all pending writes and checkpoint WAL before staging re-encryption. */
+    err = vireo_db_flush_locked(db, 1);
+    if (err != VIREO_OK) {
+        vireo_db_unlock_write(db);
+        return err;
+    }
+
+    pthread_rwlock_wrlock(&db->meta_rwlock);
+    for (size_t i = 0; i < db->part_count; i++) {
+        vireo_part_slot_t *s = db->parts[i];
+        if (!s || s->deleted_in_mem || s->meta.state == VIREO_PART_DELETED) continue;
+        if (s->ref_count > 0) {
+            pthread_rwlock_unlock(&db->meta_rwlock);
+            vireo_db_unlock_write(db);
+            return VIREO_ERR_LOCK_BUSY;
+        }
+    }
+
+    size_t max_items = db->part_count > 0 ? db->part_count : 1u;
+    rotate_stage_item_t *items = (rotate_stage_item_t *)calloc(max_items, sizeof(*items));
+    if (!items) {
+        pthread_rwlock_unlock(&db->meta_rwlock);
+        vireo_db_unlock_write(db);
+        return VIREO_ERR_NO_MEMORY;
+    }
+
+    vireo_key_t old_key = db->cfg.encryption_key;
+    size_t item_cnt = 0;
+    for (size_t i = 0; i < db->part_count; i++) {
+        vireo_part_slot_t *s = db->parts[i];
+        if (!s || s->deleted_in_mem || s->meta.state == VIREO_PART_DELETED ||
+            s->meta.state == VIREO_PART_PENDING_DELETE) {
+            continue;
+        }
+        close_slot_write_fd(db, s);
+
+        rotate_stage_item_t *it = &items[item_cnt++];
+        it->part_id = s->meta.id;
+        it->is_archived = s->meta.is_archived;
+
+        const char *rel = s->meta.is_archived ? s->meta.archive_relpath : s->meta.data_relpath;
+        err = vireo_db_full_path(db, rel, it->target_path, sizeof(it->target_path));
+        if (err != VIREO_OK) goto stage_fail;
+
+        snprintf(it->parent_dir, sizeof(it->parent_dir), "%s", it->target_path);
+        char *slash = strrchr(it->parent_dir, '/');
+        if (slash) *slash = '\0';
+
+        char sname[96];
+        snprintf(sname, sizeof(sname), "rekey_p%06llu.%s",
+                 (unsigned long long)s->meta.id, s->meta.is_archived ? "vza" : "vdb");
+        err = vireo_os_join_path(it->staged_path, sizeof(it->staged_path), db->tmp_dir, sname);
+        if (err != VIREO_OK) goto stage_fail;
+
+        if (s->meta.is_archived) {
+            char t_src[VIREO_MAX_PATH_LEN], t_dst[VIREO_MAX_PATH_LEN];
+            char sn1[64], sn2[64];
+            snprintf(sn1, sizeof(sn1), "rekey_src_%06llu.vdb", (unsigned long long)s->meta.id);
+            snprintf(sn2, sizeof(sn2), "rekey_dst_%06llu.vdb", (unsigned long long)s->meta.id);
+            err = vireo_os_join_path(t_src, sizeof(t_src), db->tmp_dir, sn1);
+            if (err == VIREO_OK) err = vireo_os_join_path(t_dst, sizeof(t_dst), db->tmp_dir, sn2);
+            if (err == VIREO_OK) {
+                err = vireo_archive_decompress_file(it->target_path, t_src, db->cfg.file_mode);
+            }
+            if (err == VIREO_OK) {
+                err = vireo_part_reencrypt_file(t_src, t_dst, s->meta.id, &old_key, new_key,
+                                                db->cfg.file_mode, NULL);
+            }
+            if (err == VIREO_OK) {
+                err = vireo_archive_compress_file(t_dst, it->staged_path, db->tmp_dir,
+                                                  &s->meta, db->cfg.file_mode, &it->new_size);
+            }
+            (void)vireo_os_unlink(t_src);
+            (void)vireo_os_unlink(t_dst);
+            if (err != VIREO_OK) goto stage_fail;
+        } else {
+            err = vireo_part_reencrypt_file(it->target_path, it->staged_path,
+                                            s->meta.id, &old_key, new_key,
+                                            db->cfg.file_mode, &it->new_size);
+            if (err != VIREO_OK) goto stage_fail;
+        }
+    }
+
+    /* Commit phase: atomically swap all staged files into place. */
+    for (size_t i = 0; i < item_cnt; i++) {
+        err = vireo_os_rename(items[i].staged_path, items[i].target_path);
+        if (err != VIREO_OK) goto stage_fail;
+        (void)vireo_os_fsync_dir(items[i].parent_dir);
+        vireo_cache_invalidate_partition(&db->cache, items[i].part_id);
+        vireo_part_slot_t *s = vireo_db_find_part_locked(db, items[i].part_id);
+        if (s && items[i].is_archived && items[i].new_size > 0) {
+            s->meta.physical_bytes = items[i].new_size;
+            (void)vireo_part_meta_save(db->root_dir, &s->meta, db->cfg.file_mode, 0);
+        }
+    }
+
+    /* Rotate WAL segment and remove old segment encrypted with old_key. */
+    uint32_t old_seg = db->wal.active_seg;
+    uint64_t ckpt_tx = db->wal.checkpoint_tx;
+    vireo_wal_close(&db->wal);
+    char old_log[VIREO_MAX_PATH_LEN], old_idx[VIREO_MAX_PATH_LEN], wal_dir[VIREO_MAX_PATH_LEN];
+    if (vireo_os_join_path(wal_dir, sizeof(wal_dir), db->root_dir, "wal") == VIREO_OK) {
+        char ln[48], in[48];
+        snprintf(ln, sizeof(ln), "wal-%04u.log", old_seg);
+        snprintf(in, sizeof(in), "wal-%04u.idx", old_seg);
+        if (vireo_os_join_path(old_log, sizeof(old_log), wal_dir, ln) == VIREO_OK) {
+            (void)vireo_os_unlink(old_log);
+        }
+        if (vireo_os_join_path(old_idx, sizeof(old_idx), wal_dir, in) == VIREO_OK) {
+            (void)vireo_os_unlink(old_idx);
+        }
+        (void)vireo_os_fsync_dir(wal_dir);
+    }
+
+    db->cfg.encryption_key = *new_key;
+    db->meta.enc_key_id = new_key->key_id;
+    db->meta.wal_active_seg = old_seg + 1u;
+
+    err = vireo_meta_save(db->root_dir, &db->meta, db->cfg.file_mode, 0);
+    if (err == VIREO_OK) {
+        err = vireo_wal_open(&db->wal, db->root_dir, db->meta.wal_active_seg,
+                             ckpt_tx, db->cfg.wal_max_segment_bytes,
+                             db->cfg.wal_max_segments, db->cfg.file_mode, 0,
+                             &db->cfg.encryption_key);
+    }
+
+    vireo_guard_zeroize(&old_key, sizeof(old_key));
+    free(items);
+    pthread_rwlock_unlock(&db->meta_rwlock);
+    vireo_db_unlock_write(db);
+    return err;
+
+stage_fail:
+    for (size_t i = 0; i < item_cnt; i++) {
+        (void)vireo_os_unlink(items[i].staged_path);
+    }
+    vireo_guard_zeroize(&old_key, sizeof(old_key));
+    free(items);
+    pthread_rwlock_unlock(&db->meta_rwlock);
+    vireo_db_unlock_write(db);
+    return err;
+}

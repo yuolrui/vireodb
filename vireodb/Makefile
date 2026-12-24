@@ -36,11 +36,12 @@ OBJS     := $(patsubst src/%.c,build/obj/%.o,$(SRCS))
 PIC_OBJS := $(patsubst src/%.c,build/pic/%.o,$(SRCS))
 DEPS     := $(OBJS:.o=.d) $(PIC_OBJS:.o=.d)
 
+PREFIX  ?= /usr/local
 TEST_BINS := build/test_unit build/test_integration build/test_fault_injection build/test_stage5
 
-.PHONY: all clean test asan bench
+.PHONY: all clean test asan bench install
 
-all: build/libvireodb.a build/libvireodb.so build/basic_usage $(TEST_BINS) build/test_bench
+all: build/libvireodb.a build/libvireodb.so build/basic_usage build/vireoctl $(TEST_BINS) build/test_bench
 
 build/obj/%.o: src/%.c
 	@mkdir -p $(dir $@)
@@ -61,6 +62,9 @@ build/libvireodb.so: $(PIC_OBJS)
 	$(CC) -shared -o $@ $^ $(LDFLAGS)
 
 build/basic_usage: examples/basic_usage.c build/libvireodb.a
+	$(CC) $(CFLAGS) $< build/libvireodb.a -o $@ $(LDFLAGS)
+
+build/vireoctl: tools/vireoctl.c build/libvireodb.a
 	$(CC) $(CFLAGS) $< build/libvireodb.a -o $@ $(LDFLAGS)
 
 build/test_unit: tests/test_unit.c build/libvireodb.a
@@ -86,6 +90,15 @@ test: all
 
 bench: build/test_bench
 	./build/test_bench
+
+install: build/libvireodb.a build/libvireodb.so build/vireoctl
+	@mkdir -p $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/bin
+	install -m 644 include/vireodb.h $(DESTDIR)$(PREFIX)/include/vireodb.h
+	install -m 644 build/libvireodb.a $(DESTDIR)$(PREFIX)/lib/libvireodb.a
+	install -m 755 build/libvireodb.so $(DESTDIR)$(PREFIX)/lib/libvireodb.so
+	install -m 755 build/vireoctl $(DESTDIR)$(PREFIX)/bin/vireoctl
+	sed 's|@PREFIX@|$(PREFIX)|g' vireodb.pc.in > $(DESTDIR)$(PREFIX)/lib/pkgconfig/vireodb.pc
+	chmod 644 $(DESTDIR)$(PREFIX)/lib/pkgconfig/vireodb.pc
 
 asan:
 	@mkdir -p build/asan

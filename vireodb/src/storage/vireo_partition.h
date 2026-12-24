@@ -91,4 +91,13 @@ int vireo_part_scan_and_index(const char *vdb_path,
                               uint64_t *out_corrupt_blocks,
                               uint64_t *out_valid_end);
 
+/* Re-encrypt every block of src_vdb into dst_vdb preserving block offsets and footer. */
+int vireo_part_reencrypt_file(const char *src_vdb,
+                              const char *dst_vdb,
+                              uint64_t part_id,
+                              const vireo_key_t *old_key,
+                              const vireo_key_t *new_key,
+                              uint32_t file_mode,
+                              uint64_t *out_new_size);
+
 #endif /* VIREO_PARTITION_H */

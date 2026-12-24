@@ -5,10 +5,11 @@
 ### Make
 
 ```bash
-make all       # 构建 libvireodb.a, libvireodb.so, 示例与全部测试
-make test      # 运行单元测试、集成测试、故障注入测试
-make asan      # AddressSanitizer + UBSan 全量回归
-make bench     # 性能基准测试
+make all                          # 构建 libvireodb.a, libvireodb.so, vireoctl, 示例与全部测试
+make test                         # 运行单元测试、集成测试、故障注入与 Stage 5 测试
+make asan                         # AddressSanitizer + UBSan 全量回归
+make bench                        # 性能基准测试
+make install PREFIX=/usr/local    # 安装头文件、库、vireoctl 与 pkg-config 文件
 ```
 
 ### CMake
@@ -17,12 +18,33 @@ make bench     # 性能基准测试
 cmake -S . -B build-cmake
 cmake --build build-cmake -j
 ctest --test-dir build-cmake --output-on-failure
+cmake --install build-cmake --prefix /usr/local
 ```
 
 ### 交叉编译示例
 
 ```bash
 CC=aarch64-linux-gnu-gcc AR=aarch64-linux-gnu-ar make all
+```
+
+### vireoctl 运维命令速查
+
+```bash
+vireoctl version
+vireoctl info <db_dir>
+vireoctl stats <db_dir>
+vireoctl health <db_dir>
+vireoctl partitions <db_dir>
+vireoctl recent <db_dir> [category|all] [limit]
+vireoctl verify <db_dir>
+vireoctl rebuild-index <db_dir> [part_id]
+vireoctl salvage <db_dir> [limit]
+vireoctl backup <db_dir> <dest_dir>
+vireoctl backup-meta <db_dir> <dest_dir>
+vireoctl maint <db_dir>
+vireoctl sync-export <db_dir> <category|all> <since_seq> <bundle_path>
+vireoctl sync-verify <bundle_path>
+vireoctl sync-import <db_dir> <bundle_path>
 ```
 
 ## 2. 嵌入式部署建议

@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: vireodb
+Description: Embedded lightweight local storage and query engine
+Version: 0.3.0
+Libs: -L${libdir} -lvireodb -pthread
+Cflags: -I${includedir}

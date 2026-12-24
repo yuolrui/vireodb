@@ -600,6 +600,13 @@ int vireo_guard_decrypt(const vireo_key_t *key,
                         uint8_t **out_plain,
                         size_t *out_len);
 
+/**
+ * Atomically rotate the encryption key of an open encrypted database.
+ * Stages re-encrypted partitions and archives in tmp/ before committing,
+ * updates meta.json enc_key_id, rotates WAL, and zeroizes old key material.
+ */
+int vireo_rotate_key(vireo_db *db, const vireo_key_t *new_key);
+
 /* ---------------- Stage 5: VireoSync (Offline Delta Bundles) ---------------- */
 
 typedef struct vireo_sync_stats {

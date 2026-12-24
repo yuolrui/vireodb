@@ -131,6 +131,7 @@ int vireo_internal_rebuild_index(vireo_db *db, uint64_t part_id);
 int vireo_internal_run_maintenance(vireo_db *db);
 int vireo_internal_verify_integrity(vireo_db *db, uint64_t part_id, uint64_t *checked, uint64_t *bad);
 int vireo_internal_backup(vireo_db *db, const char *dest_dir);
+int vireo_internal_rotate_key(vireo_db *db, const vireo_key_t *new_key);
 
 /* Query engine internals */
 int vireo_internal_cursor_open(vireo_db *db, const vireo_query_t *query, vireo_cursor **out_cursor);

@@ -233,6 +233,10 @@ int vireo_backup(vireo_db *db, const char *dest_dir) {
     return vireo_internal_backup(db, dest_dir);
 }
 
+int vireo_rotate_key(vireo_db *db, const vireo_key_t *new_key) {
+    return vireo_internal_rotate_key(db, new_key);
+}
+
 int vireo_get_stats(vireo_db *db, vireo_stats_t *stats) {
     if (!db || !stats) return VIREO_ERR_INVALID_ARG;
     memset(stats, 0, sizeof(*stats));

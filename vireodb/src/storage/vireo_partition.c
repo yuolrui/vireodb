@@ -444,3 +444,99 @@ int vireo_part_scan_and_index(const char *vdb_path,
     if (out_valid_end) *out_valid_end = valid_end;
     return VIREO_OK;
 }
+
+int vireo_part_reencrypt_file(const char *src_vdb,
+                              const char *dst_vdb,
+                              uint64_t part_id,
+                              const vireo_key_t *old_key,
+                              const vireo_key_t *new_key,
+                              uint32_t file_mode,
+                              uint64_t *out_new_size) {
+    if (!src_vdb || !dst_vdb || !old_key || !new_key) return VIREO_ERR_INVALID_ARG;
+    if (out_new_size) *out_new_size = 0;
+
+    int src_fd = -1;
+    int err = vireo_os_open_read(src_vdb, &src_fd);
+    if (err != VIREO_OK) return err;
+
+    uint64_t file_sz = 0;
+    err = vireo_os_file_size(src_vdb, &file_sz);
+    if (err != VIREO_OK) { vireo_os_close(src_fd); return err; }
+
+    err = vireo_part_verify_header(src_fd, NULL, NULL);
+    if (err != VIREO_OK) { vireo_os_close(src_fd); return err; }
+
+    uint8_t file_hdr[VIREO_VDB_HDR_SIZE];
+    size_t got = 0;
+    err = vireo_os_pread_exact(src_fd, file_hdr, sizeof(file_hdr), 0, &got);
+    if (err != VIREO_OK || got != sizeof(file_hdr)) {
+        vireo_os_close(src_fd);
+        return err != VIREO_OK ? err : VIREO_ERR_CORRUPT;
+    }
+
+    int dst_fd = -1;
+    err = vireo_os_open_rw(dst_vdb, file_mode ? file_mode : 0600u, 1, &dst_fd);
+    if (err != VIREO_OK) { vireo_os_close(src_fd); return err; }
+
+    err = vireo_os_pwrite_all(dst_fd, file_hdr, sizeof(file_hdr), 0);
+    if (err != VIREO_OK) goto fail;
+
+    uint64_t off = VIREO_VDB_HDR_SIZE;
+    uint64_t out_sz = VIREO_VDB_HDR_SIZE;
+    while (off < file_sz) {
+        uint8_t magbuf[4];
+        size_t mg = 0;
+        err = vireo_os_pread_exact(src_fd, magbuf, 4u, off, &mg);
+        if (err != VIREO_OK || mg != 4u) { err = VIREO_ERR_CORRUPT; goto fail; }
+
+        uint32_t magic = vireo_get_u32(magbuf);
+        if (magic == VIREO_FTR_MAGIC) {
+            if (file_sz - off < VIREO_VDB_FTR_SIZE) { err = VIREO_ERR_CORRUPT; goto fail; }
+            uint8_t ftr[VIREO_VDB_FTR_SIZE];
+            err = vireo_os_pread_exact(src_fd, ftr, sizeof(ftr), off, &got);
+            if (err != VIREO_OK || got != sizeof(ftr)) { err = VIREO_ERR_CORRUPT; goto fail; }
+            err = vireo_os_pwrite_all(dst_fd, ftr, sizeof(ftr), out_sz);
+            if (err != VIREO_OK) goto fail;
+            out_sz += sizeof(ftr);
+            break;
+        }
+
+        vireo_block_hdr_t bh;
+        err = vireo_part_read_block_hdr(src_fd, off, &bh);
+        if (err != VIREO_OK) goto fail;
+
+        uint8_t *plain = NULL;
+        size_t plain_len = 0;
+        err = vireo_part_read_block_payload(src_fd, part_id, off, &bh, old_key, &plain, &plain_len);
+        if (err != VIREO_OK) goto fail;
+
+        uint64_t new_blk_off = 0;
+        uint64_t new_end = 0;
+        err = vireo_part_append_block(dst_fd, part_id, out_sz, plain, plain_len,
+                                      bh.record_count, bh.min_ts_ms, bh.max_ts_ms,
+                                      bh.min_seq, bh.max_seq, bh.level_mask,
+                                      new_key, 0, &new_blk_off, &new_end);
+        vireo_guard_zeroize(plain, plain_len);
+        free(plain);
+        if (err != VIREO_OK) goto fail;
+
+        off += VIREO_BLK_HDR_SIZE + bh.block_len;
+        out_sz = new_end;
+    }
+
+    err = vireo_os_fsync(dst_fd);
+    vireo_os_close(dst_fd);
+    vireo_os_close(src_fd);
+    if (err != VIREO_OK) {
+        (void)vireo_os_unlink(dst_vdb);
+        return err;
+    }
+    if (out_new_size) *out_new_size = out_sz;
+    return VIREO_OK;
+
+fail:
+    vireo_os_close(dst_fd);
+    vireo_os_close(src_fd);
+    (void)vireo_os_unlink(dst_vdb);
+    return err;
+}

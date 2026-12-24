@@ -56,6 +56,11 @@ target_include_directories(basic_usage PRIVATE include)
 target_compile_options(basic_usage PRIVATE ${VIREO_CFLAGS})
 target_link_libraries(basic_usage PRIVATE vireodb_static)
 
+add_executable(vireoctl tools/vireoctl.c)
+target_include_directories(vireoctl PRIVATE include)
+target_compile_options(vireoctl PRIVATE ${VIREO_CFLAGS})
+target_link_libraries(vireoctl PRIVATE vireodb_static)
+
 enable_testing()
 
 foreach(t test_unit test_integration test_fault_injection test_stage5 test_bench)
@@ -67,3 +72,17 @@ foreach(t test_unit test_integration test_fault_injection test_stage5 test_bench
         add_test(NAME ${t} COMMAND ${t})
     endif()
 endforeach()
+
+include(GNUInstallDirs)
+set(PREFIX "${CMAKE_INSTALL_PREFIX}")
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/vireodb.pc.in
+               ${CMAKE_CURRENT_BINARY_DIR}/vireodb.pc @ONLY)
+
+install(TARGETS vireodb_static vireodb_shared vireoctl
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+install(FILES include/vireodb.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/vireodb.pc
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
