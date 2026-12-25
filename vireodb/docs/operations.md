@@ -42,10 +42,13 @@ vireoctl salvage <db_dir> [limit]
 vireoctl backup <db_dir> <dest_dir>
 vireoctl backup-meta <db_dir> <dest_dir>
 vireoctl maint <db_dir>
+vireoctl --key-file <old.key> --key-id <id> --new-key-file <new.key> --new-key-id <new_id> rotate-key <db_dir>
 vireoctl sync-export <db_dir> <category|all> <since_seq> <bundle_path>
 vireoctl sync-verify <bundle_path>
 vireoctl sync-import <db_dir> <bundle_path>
 ```
+
+> 加密库操作需附加 `--key-file <path> --key-id <id>`（支持 32 字节原始密钥或 64 位十六进制密钥文件，程序退出前自动清零内存，不在命令行暴露密钥内容）。
 
 ## 2. 嵌入式部署建议
 

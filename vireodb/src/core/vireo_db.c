@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 static void format_part_ts(int64_t ts_ms, char *out, size_t out_sz) {
     time_t sec = (time_t)(ts_ms / 1000);
@@ -790,6 +791,19 @@ int vireo_internal_open(const char *path, const vireo_config_t *config, vireo_db
             err = VIREO_ERR_BAD_STATE;
             goto fail;
         }
+    } else if (cfg.open_flags & VIREO_OPEN_SALVAGE_MODE) {
+        memset(&db->meta, 0, sizeof(db->meta));
+        db->meta.format_version = VIREO_FORMAT_VERSION;
+        db->meta.next_part_id = 1;
+        db->meta.wal_active_seg = 1;
+        db->degraded_corrupt = 1;
+        if (cfg.open_flags & VIREO_OPEN_ENCRYPTED) {
+            db->meta.is_encrypted = 1;
+            db->meta.enc_key_id = cfg.encryption_key.key_id;
+            db->encrypted = 1;
+        }
+        vireo_log_emit(&db->logger, VIREO_LOG_WARN,
+                       "meta.json missing in salvage mode; scanning data partitions");
     } else {
         if (!(cfg.open_flags & VIREO_OPEN_CREATE)) { err = VIREO_ERR_NOT_FOUND; goto fail; }
         db->meta.format_version = VIREO_FORMAT_VERSION;
@@ -849,6 +863,76 @@ int vireo_internal_open(const char *path, const vireo_config_t *config, vireo_db
             (void)add_part_slot_locked(db, slot);
         }
         free(ids);
+    }
+
+    /* Salvage fallback: scan data/<category> .vdb files directly when manifests are missing/corrupt. */
+    if ((cfg.open_flags & VIREO_OPEN_SALVAGE_MODE) && db->part_count == 0) {
+        char data_root[VIREO_MAX_PATH_LEN];
+        if (vireo_os_join_path(data_root, sizeof(data_root), path, "data") == VIREO_OK) {
+            DIR *dd = opendir(data_root);
+            if (dd) {
+                const vireo_key_t *skey = db->encrypted ? &db->cfg.encryption_key : NULL;
+                struct dirent *cat_ent;
+                while ((cat_ent = readdir(dd)) != NULL) {
+                    if (cat_ent->d_name[0] == '.') continue;
+                    size_t clen = strlen(cat_ent->d_name);
+                    if (clen >= VIREO_MAX_CATEGORY_LEN) continue;
+                    if (vireo_os_validate_name(cat_ent->d_name, VIREO_MAX_CATEGORY_LEN) != VIREO_OK) continue;
+                    char cat_dir[VIREO_MAX_PATH_LEN];
+                    if (vireo_os_join_path(cat_dir, sizeof(cat_dir), data_root, cat_ent->d_name) != VIREO_OK) continue;
+                    DIR *cd = opendir(cat_dir);
+                    if (!cd) continue;
+                    struct dirent *fent;
+                    while ((fent = readdir(cd)) != NULL) {
+                        size_t flen = strlen(fent->d_name);
+                        if (flen < 5 || strcmp(fent->d_name + flen - 4, ".vdb") != 0) continue;
+                        if (5u + clen + 1u + flen >= 128u) continue;
+                        unsigned long long pid = 0;
+                        if (sscanf(fent->d_name, "p%llu_", &pid) != 1 || pid == 0) continue;
+                        char vdb_path[VIREO_MAX_PATH_LEN];
+                        if (vireo_os_join_path(vdb_path, sizeof(vdb_path), cat_dir, fent->d_name) != VIREO_OK) continue;
+                        vireo_part_slot_t *slot = (vireo_part_slot_t *)calloc(1, sizeof(*slot));
+                        if (!slot) continue;
+                        slot->write_fd = -1;
+                        slot->meta.id = (uint64_t)pid;
+                        memcpy(slot->meta.category, cat_ent->d_name, clen + 1u);
+                        slot->meta.format_version = VIREO_FORMAT_VERSION;
+                        slot->meta.state = VIREO_PART_SEALED;
+                        int rn = snprintf(slot->meta.data_relpath, sizeof(slot->meta.data_relpath),
+                                          "data/%.*s/%.*s",
+                                          (int)(VIREO_MAX_CATEGORY_LEN - 1u), cat_ent->d_name,
+                                          (int)(sizeof(slot->meta.data_relpath) - VIREO_MAX_CATEGORY_LEN - 8u), fent->d_name);
+                        if (rn < 0 || (size_t)rn >= sizeof(slot->meta.data_relpath)) {
+                            free(slot);
+                            continue;
+                        }
+                        uint64_t bad = 0, vend = 0;
+                        vireo_part_index_t idx;
+                        memset(&idx, 0, sizeof(idx));
+                        if (vireo_part_scan_and_index(vdb_path, slot->meta.id, 0, skey,
+                                                      &slot->meta, &idx, &bad, &vend) == VIREO_OK &&
+                            slot->meta.record_count > 0) {
+                            if (bad > 0) {
+                                db->corrupt_records += bad;
+                                db->degraded_corrupt = 1;
+                            }
+                            if (slot->meta.id >= db->meta.next_part_id) db->meta.next_part_id = slot->meta.id + 1;
+                            if (slot->meta.max_seq > db->meta.last_seq) db->meta.last_seq = slot->meta.max_seq;
+                            if (slot->meta.max_ts_ms > db->meta.last_ts_ms) db->meta.last_ts_ms = slot->meta.max_ts_ms;
+                            slot->idx = idx;
+                            slot->idx_loaded = 1;
+                            db->degraded_corrupt = 1;
+                            (void)add_part_slot_locked(db, slot);
+                        } else {
+                            vireo_index_free(&idx);
+                            free(slot);
+                        }
+                    }
+                    closedir(cd);
+                }
+                closedir(dd);
+            }
+        }
     }
 
     /* Complete interrupted PENDING_DELETE cleanups & scan/repair unsealed .vdb files */
@@ -1154,12 +1238,19 @@ int vireo_internal_insert_batch(vireo_db *db,
         wr->len = enc_len;
         wb->bytes += enc_len;
 
+        uint64_t prev_last_seq = db->meta.last_seq;
+        int64_t  prev_last_ts  = db->meta.last_ts_ms;
+        uint8_t  prev_last_hash[32];
+        memcpy(prev_last_hash, db->meta.last_hash, 32);
+
+        pthread_rwlock_wrlock(&db->meta_rwlock);
         if (seq > db->meta.last_seq) db->meta.last_seq = seq;
         if (ts_ms > db->meta.last_ts_ms) db->meta.last_ts_ms = ts_ms;
         if (db->hash_chain_enabled) memcpy(db->meta.last_hash, new_hash, 32);
-
         db->write_count++;
         db->write_bytes += enc_len;
+        pthread_rwlock_unlock(&db->meta_rwlock);
+
         if (statuses) {
             statuses[i].err = VIREO_OK;
             statuses[i].seq = seq;
@@ -1176,7 +1267,12 @@ int vireo_internal_insert_batch(vireo_db *db,
             int ferr = flush_one_wbuf_locked(db, wb, db->cfg.sync_mode == VIREO_SYNC_FULL);
             if (ferr != VIREO_OK) {
                 if (first_err == VIREO_OK) first_err = ferr;
+                pthread_rwlock_wrlock(&db->meta_rwlock);
+                db->meta.last_seq = prev_last_seq;
+                db->meta.last_ts_ms = prev_last_ts;
+                if (db->hash_chain_enabled) memcpy(db->meta.last_hash, prev_last_hash, 32);
                 db->write_failures++;
+                pthread_rwlock_unlock(&db->meta_rwlock);
                 if (statuses) statuses[i].err = ferr;
                 ok_cnt--;
                 fail_cnt++;
@@ -1501,7 +1597,7 @@ int vireo_internal_verify_integrity(vireo_db *db, uint64_t part_id, uint64_t *ch
     size_t cnt = 0;
     for (size_t i = 0; i < n && ids; i++) {
         vireo_part_slot_t *s = db->parts[i];
-        if (!s || s->deleted_in_mem || s->meta.state == VIREO_PART_DELETED || s->meta.is_archived) continue;
+        if (!s || s->deleted_in_mem || s->meta.state == VIREO_PART_DELETED) continue;
         if (part_id != 0 && s->meta.id != part_id) continue;
         ids[cnt++] = s->meta.id;
     }
@@ -1509,19 +1605,57 @@ int vireo_internal_verify_integrity(vireo_db *db, uint64_t part_id, uint64_t *ch
 
     for (size_t i = 0; i < cnt; i++) {
         char rel[128];
+        char arch_rel[128];
+        int is_arch = 0;
         rel[0] = '\0';
+        arch_rel[0] = '\0';
         pthread_rwlock_rdlock(&db->meta_rwlock);
         vireo_part_slot_t *s = vireo_db_find_part_locked(db, ids[i]);
-        if (s) snprintf(rel, sizeof(rel), "%s", s->meta.data_relpath);
+        if (s) {
+            is_arch = s->meta.is_archived;
+            snprintf(rel, sizeof(rel), "%s", s->meta.data_relpath);
+            snprintf(arch_rel, sizeof(arch_rel), "%s", s->meta.archive_relpath);
+        }
         pthread_rwlock_unlock(&db->meta_rwlock);
-        if (!rel[0]) continue;
 
         char vdb_path[VIREO_MAX_PATH_LEN];
-        if (vireo_db_full_path(db, rel, vdb_path, sizeof(vdb_path)) != VIREO_OK) continue;
+        char tmp_arch_vdb[VIREO_MAX_PATH_LEN];
+        tmp_arch_vdb[0] = '\0';
+
+        if (is_arch) {
+            char arch_path[VIREO_MAX_PATH_LEN];
+            if (!arch_rel[0] || vireo_db_full_path(db, arch_rel, arch_path, sizeof(arch_path)) != VIREO_OK) {
+                tot_bad++;
+                continue;
+            }
+            char tname[64];
+            snprintf(tname, sizeof(tname), "verify_arch_%llu_%ld.vdb",
+                     (unsigned long long)ids[i], (long)getpid());
+            if (vireo_os_join_path(tmp_arch_vdb, sizeof(tmp_arch_vdb), db->tmp_dir, tname) != VIREO_OK) {
+                tot_bad++;
+                continue;
+            }
+            if (vireo_archive_decompress_file(arch_path, tmp_arch_vdb, db->cfg.file_mode) != VIREO_OK) {
+                tot_bad++;
+                (void)vireo_os_unlink(tmp_arch_vdb);
+                continue;
+            }
+            snprintf(vdb_path, sizeof(vdb_path), "%s", tmp_arch_vdb);
+        } else {
+            if (!rel[0] || vireo_db_full_path(db, rel, vdb_path, sizeof(vdb_path)) != VIREO_OK) continue;
+        }
+
         int fd = -1;
-        if (vireo_os_open_read(vdb_path, &fd) != VIREO_OK) continue;
+        if (vireo_os_open_read(vdb_path, &fd) != VIREO_OK) {
+            if (tmp_arch_vdb[0]) (void)vireo_os_unlink(tmp_arch_vdb);
+            continue;
+        }
         uint64_t fsz = 0;
-        if (vireo_os_file_size(vdb_path, &fsz) != VIREO_OK) { vireo_os_close(fd); continue; }
+        if (vireo_os_file_size(vdb_path, &fsz) != VIREO_OK) {
+            vireo_os_close(fd);
+            if (tmp_arch_vdb[0]) (void)vireo_os_unlink(tmp_arch_vdb);
+            continue;
+        }
 
         uint64_t off = VIREO_VDB_HDR_SIZE;
         while (off < fsz) {
@@ -1560,6 +1694,7 @@ int vireo_internal_verify_integrity(vireo_db *db, uint64_t part_id, uint64_t *ch
             off += VIREO_BLK_HDR_SIZE + bh.block_len;
         }
         vireo_os_close(fd);
+        if (tmp_arch_vdb[0]) (void)vireo_os_unlink(tmp_arch_vdb);
     }
     free(ids);
     if (checked) *checked = tot_checked;

@@ -4,6 +4,7 @@
 #include "vireo_os.h"
 
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -225,19 +226,19 @@ static void test_vireo_sync_and_upgrade(void) {
     /* Export delta bundle with seq > 3 */
     vireo_sync_stats_t st;
     assert(vireo_sync_export(src, "audit", 3, bundle, &st) == VIREO_OK);
-    assert(st.exported == 7);
+    assert(st.exported == 7 && st.max_seq == 10);
     assert(vireo_sync_verify(bundle, &st) == VIREO_OK);
-    assert(st.exported == 7);
+    assert(st.exported == 7 && st.max_seq == 10);
     assert(vireo_close(src) == VIREO_OK);
 
     /* Import into destination DB twice (second time must skip all duplicates) */
     vireo_db *dst = NULL;
     assert(vireo_open(dst_dir, &cfg, &dst) == VIREO_OK);
     assert(vireo_sync_import(dst, bundle, &st) == VIREO_OK);
-    assert(st.imported == 7 && st.skipped_dup == 0 && st.failed == 0);
+    assert(st.imported == 7 && st.skipped_dup == 0 && st.failed == 0 && st.max_seq == 10);
 
     assert(vireo_sync_import(dst, bundle, &st) == VIREO_OK);
-    assert(st.imported == 0 && st.skipped_dup == 7 && st.failed == 0);
+    assert(st.imported == 0 && st.skipped_dup == 7 && st.failed == 0 && st.max_seq == 10);
     assert(vireo_close(dst) == VIREO_OK);
 
     /* Corrupt bundle byte -> verify must reject with checksum error */
@@ -431,11 +432,123 @@ static void test_rotate_key(void) {
 
     uint64_t checked = 0, bad = 0;
     assert(vireo_verify_integrity(db, 0, &checked, &bad) == VIREO_OK);
-    assert(checked >= 7 && bad == 0);
+    assert(checked == 12 && bad == 0);
+    assert(vireo_close(db) == VIREO_OK);
+
+    /* Tamper with the archived .vza file and confirm verify_integrity detects it. */
+    char tcmd[512];
+    snprintf(tcmd, sizeof(tcmd),
+             "python3 -c \"import glob; p=glob.glob('%s/archive/audit/*.vza')[0]; "
+             "b=bytearray(open(p,'rb').read()); b[-1]^=0xFF; open(p,'wb').write(b)\"",
+             dir);
+    assert(system(tcmd) == 0);
+
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+    checked = 0; bad = 0;
+    assert(vireo_verify_integrity(db, 0, &checked, &bad) == VIREO_ERR_CHECKSUM);
+    assert(bad >= 1);
     assert(vireo_close(db) == VIREO_OK);
 
     rm_tree(dir);
-    printf("[PASS] VireoGuard atomic key rotation across active, sealed & archived partitions\n");
+    printf("[PASS] VireoGuard atomic key rotation + archive integrity tamper detection\n");
+}
+
+typedef struct arch_reader_ctx {
+    vireo_db *db;
+    int ok;
+} arch_reader_ctx_t;
+
+static void *arch_reader_fn(void *arg) {
+    arch_reader_ctx_t *ctx = (arch_reader_ctx_t *)arg;
+    ctx->ok = 1;
+    for (int iter = 0; iter < 10; iter++) {
+        vireo_query_t q;
+        memset(&q, 0, sizeof(q));
+        q.category = "audit";
+        q.include_archived = 1;
+        q.limit = 32;
+        vireo_result_t res;
+        if (vireo_query(ctx->db, &q, &res) != VIREO_OK || res.count != 12) {
+            ctx->ok = 0;
+            vireo_free_result(&res);
+            return NULL;
+        }
+        vireo_free_result(&res);
+    }
+    return NULL;
+}
+
+static void test_salvage_and_concurrent_archive_query(void) {
+    const char *dir = "/tmp/vireo_s5_salvage_db";
+    rm_tree(dir);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE;
+    cfg.sync_mode = VIREO_SYNC_FULL;
+    cfg.partition_max_records = 5u;
+
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+    for (int i = 0; i < 12; i++) {
+        vireo_record_t r;
+        memset(&r, 0, sizeof(r));
+        r.category = "audit";
+        r.level = VIREO_LOG_INFO;
+        r.event_type = 4000u + (uint32_t)i;
+        r.device_id = "slv-gw";
+        r.action = "ALLOW";
+        r.message = "salvageable event";
+        assert(vireo_insert(db, &r) == VIREO_OK);
+    }
+    assert(vireo_flush(db, 1) == VIREO_OK);
+
+    vireo_partition_info_t parts[8];
+    size_t pcnt = 0;
+    assert(vireo_list_partitions(db, parts, 8, &pcnt) == VIREO_OK);
+    uint64_t arch_id = 0;
+    for (size_t i = 0; i < pcnt; i++) {
+        if (parts[i].state == VIREO_PART_SEALED) { arch_id = parts[i].id; break; }
+    }
+    assert(arch_id != 0);
+    assert(vireo_archive_partition(db, arch_id) == VIREO_OK);
+
+    /* Concurrent reads over archived partition must not collide on temp files. */
+    pthread_t ths[4];
+    arch_reader_ctx_t ctxs[4];
+    for (int i = 0; i < 4; i++) {
+        ctxs[i].db = db;
+        ctxs[i].ok = 0;
+        assert(pthread_create(&ths[i], NULL, arch_reader_fn, &ctxs[i]) == 0);
+    }
+    for (int i = 0; i < 4; i++) {
+        pthread_join(ths[i], NULL);
+        assert(ctxs[i].ok == 1);
+    }
+    assert(vireo_close(db) == VIREO_OK);
+
+    /* Destroy meta.json and entire manifest/ tree, then salvage raw .vdb partitions. */
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s/meta.json %s/meta.json.bak %s/manifest", dir, dir, dir);
+    assert(system(cmd) == 0);
+
+    vireo_config_t scfg;
+    vireo_config_init(&scfg);
+    scfg.open_flags = VIREO_OPEN_READ_ONLY | VIREO_OPEN_SALVAGE_MODE;
+    assert(vireo_open(dir, &scfg, &db) == VIREO_OK);
+
+    vireo_health_t h;
+    assert(vireo_get_health(db, &h) == VIREO_OK);
+    assert(h.degraded_corrupt == 1);
+
+    vireo_result_t res;
+    assert(vireo_query_recent(db, "audit", 32, &res) == VIREO_OK);
+    assert(res.count == 7); /* 12 total - 5 archived = 7 raw .vdb rows salvaged */
+    vireo_free_result(&res);
+    assert(vireo_close(db) == VIREO_OK);
+
+    rm_tree(dir);
+    printf("[PASS] Concurrent archived queries + SALVAGE mode raw .vdb recovery without manifest\n");
 }
 
 int main(void) {
@@ -443,6 +556,7 @@ int main(void) {
     test_vireo_guard_aead();
     test_encrypted_db_end_to_end();
     test_rotate_key();
+    test_salvage_and_concurrent_archive_query();
     test_vireo_sync_and_upgrade();
     test_vireo_ipc_uds();
     printf("ALL STAGE 5 TESTS PASSED\n");

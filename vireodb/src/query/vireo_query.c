@@ -181,10 +181,9 @@ static int open_part_for_cursor(vireo_cursor *c, const snap_part_t *sp) {
         char arch_path[VIREO_MAX_PATH_LEN];
         err = vireo_db_full_path(c->db, sp->archive_relpath, arch_path, sizeof(arch_path));
         if (err != VIREO_OK) return err;
-        static uint64_t arch_tmp_seq = 0;
-        char tmp_name[64];
-        snprintf(tmp_name, sizeof(tmp_name), "qarch_p%llu_%llu.vdb",
-                 (unsigned long long)sp->id, (unsigned long long)(++arch_tmp_seq));
+        char tmp_name[96];
+        snprintf(tmp_name, sizeof(tmp_name), "qarch_p%llu_%lx.vdb",
+                 (unsigned long long)sp->id, (unsigned long)(uintptr_t)c);
         err = vireo_os_join_path(c->cur_tmp_vdb, sizeof(c->cur_tmp_vdb), c->db->tmp_dir, tmp_name);
         if (err != VIREO_OK) return err;
         err = vireo_archive_decompress_file(arch_path, c->cur_tmp_vdb, c->db->cfg.file_mode);

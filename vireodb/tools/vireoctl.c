@@ -2,9 +2,17 @@
 
 #include "vireodb.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+typedef struct cli_opts {
+    int has_key;
+    vireo_key_t key;
+    int has_new_key;
+    vireo_key_t new_key;
+} cli_opts_t;
 
 static const char *part_state_name(vireo_part_state_t st) {
     switch (st) {
@@ -29,35 +37,104 @@ static const char *health_name(vireo_health_status_t st) {
     }
 }
 
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Load a 32-byte key (raw 32 bytes or 64 hex chars with optional trailing whitespace). */
+static int load_key_file(const char *path, uint32_t key_id, vireo_key_t *out_key) {
+    if (!path || !out_key) return VIREO_ERR_INVALID_ARG;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        fprintf(stderr, "error: cannot open key file %s\n", path);
+        return VIREO_ERR_NOT_FOUND;
+    }
+    uint8_t buf[128];
+    size_t n = fread(buf, 1, sizeof(buf), fp);
+    int extra = fgetc(fp);
+    fclose(fp);
+    if (extra != EOF) {
+        vireo_guard_zeroize(buf, sizeof(buf));
+        fprintf(stderr, "error: key file %s is unexpectedly large\n", path);
+        return VIREO_ERR_INVALID_ARG;
+    }
+
+    memset(out_key, 0, sizeof(*out_key));
+    out_key->key_id = key_id;
+
+    if (n == 32u) {
+        memcpy(out_key->bytes, buf, 32u);
+        vireo_guard_zeroize(buf, sizeof(buf));
+        return VIREO_OK;
+    }
+
+    /* Trim trailing whitespace for hex-encoded key files. */
+    while (n > 0 && isspace((unsigned char)buf[n - 1])) n--;
+    if (n == 64u) {
+        for (size_t i = 0; i < 32u; i++) {
+            int hi = hex_val((char)buf[i * 2u]);
+            int lo = hex_val((char)buf[i * 2u + 1u]);
+            if (hi < 0 || lo < 0) {
+                vireo_guard_zeroize(buf, sizeof(buf));
+                vireo_guard_zeroize(out_key, sizeof(*out_key));
+                fprintf(stderr, "error: invalid hex character in key file %s\n", path);
+                return VIREO_ERR_INVALID_ARG;
+            }
+            out_key->bytes[i] = (uint8_t)((hi << 4) | lo);
+        }
+        vireo_guard_zeroize(buf, sizeof(buf));
+        return VIREO_OK;
+    }
+
+    vireo_guard_zeroize(buf, sizeof(buf));
+    fprintf(stderr, "error: key file %s must contain 32 raw bytes or 64 hex chars\n", path);
+    return VIREO_ERR_INVALID_ARG;
+}
+
 static void print_usage(const char *prog) {
     fprintf(stderr,
         "VireoDB CLI Ops Tool (%s)\n"
         "Usage:\n"
-        "  %s version\n"
-        "  %s info <db_dir>\n"
-        "  %s stats <db_dir>\n"
-        "  %s health <db_dir>\n"
-        "  %s partitions <db_dir>\n"
-        "  %s recent <db_dir> [category|all] [limit]\n"
-        "  %s verify <db_dir>\n"
-        "  %s rebuild-index <db_dir> [part_id]\n"
-        "  %s salvage <db_dir> [limit]\n"
-        "  %s backup <db_dir> <dest_dir>\n"
-        "  %s backup-meta <db_dir> <dest_dir>\n"
-        "  %s maint <db_dir>\n"
-        "  %s sync-export <db_dir> <category|all> <since_seq> <bundle_path>\n"
-        "  %s sync-verify <bundle_path>\n"
-        "  %s sync-import <db_dir> <bundle_path>\n",
-        vireo_version(),
-        prog, prog, prog, prog, prog, prog, prog,
-        prog, prog, prog, prog, prog, prog, prog, prog);
+        "  %s [options] <command> [args...]\n\n"
+        "Options:\n"
+        "  --key-file <path>      32-byte raw or 64-char hex encryption key file\n"
+        "  --key-id <id>          Encryption key ID (uint32)\n"
+        "  --new-key-file <path>  New encryption key file (for rotate-key)\n"
+        "  --new-key-id <id>      New encryption key ID (for rotate-key)\n\n"
+        "Commands:\n"
+        "  version\n"
+        "  info <db_dir>\n"
+        "  stats <db_dir>\n"
+        "  health <db_dir>\n"
+        "  partitions <db_dir>\n"
+        "  recent <db_dir> [category|all] [limit]\n"
+        "  verify <db_dir>\n"
+        "  rebuild-index <db_dir> [part_id]\n"
+        "  salvage <db_dir> [limit]\n"
+        "  backup <db_dir> <dest_dir>\n"
+        "  backup-meta <db_dir> <dest_dir>\n"
+        "  maint <db_dir>\n"
+        "  rotate-key <db_dir>\n"
+        "  sync-export <db_dir> <category|all> <since_seq> <bundle_path>\n"
+        "  sync-verify <bundle_path>\n"
+        "  sync-import <db_dir> <bundle_path>\n",
+        vireo_version(), prog);
 }
 
-static int open_db(const char *path, uint32_t flags, vireo_db **db) {
+static int open_db(const char *path, uint32_t flags, const cli_opts_t *opts, vireo_db **db) {
     vireo_config_t cfg;
     vireo_config_init(&cfg);
     cfg.open_flags = flags;
+    if (opts && opts->has_key) {
+        cfg.open_flags |= VIREO_OPEN_ENCRYPTED;
+        cfg.has_encryption_key = 1;
+        cfg.encryption_key = opts->key;
+    }
     int err = vireo_open(path, &cfg, db);
+    vireo_guard_zeroize(&cfg.encryption_key, sizeof(cfg.encryption_key));
     if (err != VIREO_OK) {
         fprintf(stderr, "error: vireo_open(%s): %s\n", path, vireo_strerror(err));
     }
@@ -84,24 +161,86 @@ static void print_records(const vireo_result_t *res) {
     }
 }
 
+static int parse_args(int argc, char **argv, cli_opts_t *opts, char **pos, int *pos_cnt, int max_pos) {
+    memset(opts, 0, sizeof(*opts));
+    *pos_cnt = 0;
+    const char *key_file = NULL;
+    const char *new_key_file = NULL;
+    uint32_t key_id = 0;
+    uint32_t new_key_id = 0;
+    int got_key_id = 0;
+    int got_new_key_id = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--key-file") == 0 && i + 1 < argc) {
+            key_file = argv[++i];
+        } else if (strcmp(argv[i], "--key-id") == 0 && i + 1 < argc) {
+            key_id = (uint32_t)strtoul(argv[++i], NULL, 10);
+            got_key_id = 1;
+        } else if (strcmp(argv[i], "--new-key-file") == 0 && i + 1 < argc) {
+            new_key_file = argv[++i];
+        } else if (strcmp(argv[i], "--new-key-id") == 0 && i + 1 < argc) {
+            new_key_id = (uint32_t)strtoul(argv[++i], NULL, 10);
+            got_new_key_id = 1;
+        } else if (*pos_cnt < max_pos) {
+            pos[(*pos_cnt)++] = argv[i];
+        } else {
+            return VIREO_ERR_INVALID_ARG;
+        }
+    }
+
+    if (key_file) {
+        if (!got_key_id) {
+            fprintf(stderr, "error: --key-file requires --key-id\n");
+            return VIREO_ERR_INVALID_ARG;
+        }
+        int err = load_key_file(key_file, key_id, &opts->key);
+        if (err != VIREO_OK) return err;
+        opts->has_key = 1;
+    }
+    if (new_key_file) {
+        if (!got_new_key_id) {
+            fprintf(stderr, "error: --new-key-file requires --new-key-id\n");
+            vireo_guard_zeroize(&opts->key, sizeof(opts->key));
+            return VIREO_ERR_INVALID_ARG;
+        }
+        int err = load_key_file(new_key_file, new_key_id, &opts->new_key);
+        if (err != VIREO_OK) {
+            vireo_guard_zeroize(&opts->key, sizeof(opts->key));
+            return err;
+        }
+        opts->has_new_key = 1;
+    }
+    return VIREO_OK;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2) {
+    cli_opts_t opts;
+    char *pos[16];
+    int npos = 0;
+
+    if (parse_args(argc, argv, &opts, pos, &npos, 16) != VIREO_OK || npos < 1) {
+        vireo_guard_zeroize(&opts.key, sizeof(opts.key));
+        vireo_guard_zeroize(&opts.new_key, sizeof(opts.new_key));
         print_usage(argv[0]);
         return 1;
     }
-    const char *cmd = argv[1];
+
+    int rc = 1;
+    const char *cmd = pos[0];
 
     if (strcmp(cmd, "version") == 0) {
         printf("vireodb %s (format v%u)\n", vireo_version(), VIREO_FORMAT_VERSION);
-        return 0;
+        rc = 0;
+        goto out;
     }
 
-    if (strcmp(cmd, "info") == 0 && argc >= 3) {
+    if (strcmp(cmd, "info") == 0 && npos >= 2) {
         vireo_upgrade_report_t rep;
-        int err = vireo_check_upgrade(argv[2], &rep);
+        int err = vireo_check_upgrade(pos[1], &rep);
         if (err != VIREO_OK) {
             fprintf(stderr, "error: vireo_check_upgrade: %s\n", vireo_strerror(err));
-            return 1;
+            goto out;
         }
         printf("db_format=%u lib_format=%u compatible=%d needs_migration=%d "
                "encrypted=%d key_id=%u partitions=%u corrupt_manifests=%u total_bytes=%llu\n"
@@ -111,16 +250,17 @@ int main(int argc, char **argv) {
                rep.is_encrypted, rep.enc_key_id,
                rep.partition_count, rep.corrupt_manifests,
                (unsigned long long)rep.total_bytes, rep.detail);
-        return 0;
+        rc = 0;
+        goto out;
     }
 
-    if (strcmp(cmd, "stats") == 0 && argc >= 3) {
+    if (strcmp(cmd, "stats") == 0 && npos >= 2) {
         vireo_db *db = NULL;
-        if (open_db(argv[2], VIREO_OPEN_READ_ONLY, &db) != VIREO_OK) return 1;
+        if (open_db(pos[1], VIREO_OPEN_READ_ONLY, &opts, &db) != VIREO_OK) goto out;
         vireo_stats_t st;
         int err = vireo_get_stats(db, &st);
         vireo_close(db);
-        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); return 1; }
+        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); goto out; }
         printf("writes=%llu bytes=%llu failures=%llu queries=%llu corrupt=%llu\n"
                "partitions=%u (active=%u sealed=%u archived=%u pending_del=%u)\n"
                "data_bytes=%llu archive_bytes=%llu wal_bytes=%llu free_disk=%llu\n"
@@ -134,32 +274,34 @@ int main(int argc, char **argv) {
                (unsigned long long)st.wal_bytes, (unsigned long long)st.disk_free_bytes,
                st.memory_used_bytes, st.memory_peak_bytes, st.memory_limit_bytes,
                (unsigned long long)st.last_seq);
-        return 0;
+        rc = 0;
+        goto out;
     }
 
-    if (strcmp(cmd, "health") == 0 && argc >= 3) {
+    if (strcmp(cmd, "health") == 0 && npos >= 2) {
         vireo_db *db = NULL;
-        if (open_db(argv[2], VIREO_OPEN_READ_ONLY, &db) != VIREO_OK) return 1;
+        if (open_db(pos[1], VIREO_OPEN_READ_ONLY, &opts, &db) != VIREO_OK) goto out;
         vireo_health_t h;
         int err = vireo_get_health(db, &h);
         vireo_close(db);
-        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); return 1; }
+        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); goto out; }
         printf("status=%s read_only=%d disk_full=%d corrupt=%d clock_rollback=%d "
                "index_degraded=%d lock_supported=%d\ndetail=%s\n",
                health_name(h.status), h.read_only, h.degraded_disk_full,
                h.degraded_corrupt, h.degraded_clock_rollback,
                h.degraded_index, h.lock_supported, h.detail);
-        return h.status == VIREO_HEALTH_CRITICAL ? 2 : 0;
+        rc = h.status == VIREO_HEALTH_CRITICAL ? 2 : 0;
+        goto out;
     }
 
-    if (strcmp(cmd, "partitions") == 0 && argc >= 3) {
+    if (strcmp(cmd, "partitions") == 0 && npos >= 2) {
         vireo_db *db = NULL;
-        if (open_db(argv[2], VIREO_OPEN_READ_ONLY, &db) != VIREO_OK) return 1;
+        if (open_db(pos[1], VIREO_OPEN_READ_ONLY, &opts, &db) != VIREO_OK) goto out;
         vireo_partition_info_t parts[256];
         size_t cnt = 0;
         int err = vireo_list_partitions(db, parts, 256, &cnt);
         vireo_close(db);
-        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); return 1; }
+        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); goto out; }
         size_t shown = cnt < 256 ? cnt : 256;
         printf("total=%zu\n", cnt);
         for (size_t i = 0; i < shown; i++) {
@@ -173,22 +315,23 @@ int main(int argc, char **argv) {
                    p->has_index, p->index_corrupt, p->is_archived,
                    (unsigned long long)p->corrupt_records);
         }
-        return 0;
+        rc = 0;
+        goto out;
     }
 
-    if ((strcmp(cmd, "recent") == 0 || strcmp(cmd, "salvage") == 0) && argc >= 3) {
+    if ((strcmp(cmd, "recent") == 0 || strcmp(cmd, "salvage") == 0) && npos >= 2) {
         int salvage = (strcmp(cmd, "salvage") == 0);
         const char *cat = NULL;
         uint32_t limit = 20u;
         if (salvage) {
-            if (argc >= 4) limit = (uint32_t)strtoul(argv[3], NULL, 10);
+            if (npos >= 3) limit = (uint32_t)strtoul(pos[2], NULL, 10);
         } else {
-            if (argc >= 4 && strcmp(argv[3], "all") != 0) cat = argv[3];
-            if (argc >= 5) limit = (uint32_t)strtoul(argv[4], NULL, 10);
+            if (npos >= 3 && strcmp(pos[2], "all") != 0) cat = pos[2];
+            if (npos >= 4) limit = (uint32_t)strtoul(pos[3], NULL, 10);
         }
         uint32_t flags = VIREO_OPEN_READ_ONLY | (salvage ? VIREO_OPEN_SALVAGE_MODE : 0u);
         vireo_db *db = NULL;
-        if (open_db(argv[2], flags, &db) != VIREO_OK) return 1;
+        if (open_db(pos[1], flags, &opts, &db) != VIREO_OK) goto out;
         vireo_result_t res;
         int err = vireo_query_recent(db, cat, limit > 0 ? limit : 20u, &res);
         if (err == VIREO_OK) {
@@ -198,98 +341,126 @@ int main(int argc, char **argv) {
             fprintf(stderr, "error: vireo_query_recent: %s\n", vireo_strerror(err));
         }
         vireo_close(db);
-        return err == VIREO_OK ? 0 : 1;
+        rc = err == VIREO_OK ? 0 : 1;
+        goto out;
     }
 
-    if (strcmp(cmd, "verify") == 0 && argc >= 3) {
+    if (strcmp(cmd, "verify") == 0 && npos >= 2) {
         vireo_db *db = NULL;
-        if (open_db(argv[2], VIREO_OPEN_READ_ONLY, &db) != VIREO_OK) return 1;
+        if (open_db(pos[1], VIREO_OPEN_READ_ONLY, &opts, &db) != VIREO_OK) goto out;
         uint64_t checked = 0, bad = 0;
         int err = vireo_verify_integrity(db, 0, &checked, &bad);
         vireo_close(db);
         printf("checked=%llu bad=%llu status=%s\n",
                (unsigned long long)checked, (unsigned long long)bad, vireo_strerror(err));
-        return (err == VIREO_OK && bad == 0) ? 0 : 2;
+        rc = (err == VIREO_OK && bad == 0) ? 0 : 2;
+        goto out;
     }
 
-    if (strcmp(cmd, "rebuild-index") == 0 && argc >= 3) {
-        uint64_t pid = argc >= 4 ? (uint64_t)strtoull(argv[3], NULL, 10) : 0;
+    if (strcmp(cmd, "rebuild-index") == 0 && npos >= 2) {
+        uint64_t pid = npos >= 3 ? (uint64_t)strtoull(pos[2], NULL, 10) : 0;
         vireo_db *db = NULL;
-        if (open_db(argv[2], 0, &db) != VIREO_OK) return 1;
+        if (open_db(pos[1], 0, &opts, &db) != VIREO_OK) goto out;
         int err = vireo_rebuild_index(db, pid);
         vireo_close(db);
-        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); return 1; }
+        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); goto out; }
         printf("rebuild-index ok\n");
-        return 0;
+        rc = 0;
+        goto out;
     }
 
-    if (strcmp(cmd, "backup") == 0 && argc >= 4) {
+    if (strcmp(cmd, "rotate-key") == 0 && npos >= 2) {
+        if (!opts.has_key || !opts.has_new_key) {
+            fprintf(stderr, "error: rotate-key requires --key-file, --key-id, --new-key-file, and --new-key-id\n");
+            goto out;
+        }
         vireo_db *db = NULL;
-        if (open_db(argv[2], VIREO_OPEN_READ_ONLY, &db) != VIREO_OK) return 1;
-        int err = vireo_backup(db, argv[3]);
+        if (open_db(pos[1], 0, &opts, &db) != VIREO_OK) goto out;
+        int err = vireo_rotate_key(db, &opts.new_key);
         vireo_close(db);
-        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); return 1; }
-        printf("backup ok -> %s\n", argv[3]);
-        return 0;
+        if (err != VIREO_OK) { fprintf(stderr, "error: vireo_rotate_key: %s\n", vireo_strerror(err)); goto out; }
+        printf("rotate-key ok key_id=%u -> %u\n", opts.key.key_id, opts.new_key.key_id);
+        rc = 0;
+        goto out;
     }
 
-    if (strcmp(cmd, "backup-meta") == 0 && argc >= 4) {
+    if (strcmp(cmd, "backup") == 0 && npos >= 3) {
         vireo_db *db = NULL;
-        if (open_db(argv[2], VIREO_OPEN_READ_ONLY, &db) != VIREO_OK) return 1;
-        int err = vireo_backup_metadata(db, argv[3]);
+        if (open_db(pos[1], VIREO_OPEN_READ_ONLY, &opts, &db) != VIREO_OK) goto out;
+        int err = vireo_backup(db, pos[2]);
         vireo_close(db);
-        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); return 1; }
-        printf("backup-meta ok -> %s\n", argv[3]);
-        return 0;
+        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); goto out; }
+        printf("backup ok -> %s\n", pos[2]);
+        rc = 0;
+        goto out;
     }
 
-    if (strcmp(cmd, "maint") == 0 && argc >= 3) {
+    if (strcmp(cmd, "backup-meta") == 0 && npos >= 3) {
         vireo_db *db = NULL;
-        if (open_db(argv[2], 0, &db) != VIREO_OK) return 1;
+        if (open_db(pos[1], VIREO_OPEN_READ_ONLY, &opts, &db) != VIREO_OK) goto out;
+        int err = vireo_backup_metadata(db, pos[2]);
+        vireo_close(db);
+        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); goto out; }
+        printf("backup-meta ok -> %s\n", pos[2]);
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "maint") == 0 && npos >= 2) {
+        vireo_db *db = NULL;
+        if (open_db(pos[1], 0, &opts, &db) != VIREO_OK) goto out;
         int err = vireo_run_maintenance(db);
         vireo_close(db);
-        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); return 1; }
+        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); goto out; }
         printf("maintenance ok\n");
-        return 0;
+        rc = 0;
+        goto out;
     }
 
-    if (strcmp(cmd, "sync-export") == 0 && argc >= 6) {
-        const char *cat = strcmp(argv[3], "all") == 0 ? NULL : argv[3];
-        uint64_t since_seq = (uint64_t)strtoull(argv[4], NULL, 10);
+    if (strcmp(cmd, "sync-export") == 0 && npos >= 5) {
+        const char *cat = strcmp(pos[2], "all") == 0 ? NULL : pos[2];
+        uint64_t since_seq = (uint64_t)strtoull(pos[3], NULL, 10);
         vireo_db *db = NULL;
-        if (open_db(argv[2], VIREO_OPEN_READ_ONLY, &db) != VIREO_OK) return 1;
+        if (open_db(pos[1], VIREO_OPEN_READ_ONLY, &opts, &db) != VIREO_OK) goto out;
         vireo_sync_stats_t st;
-        int err = vireo_sync_export(db, cat, since_seq, argv[5], &st);
+        int err = vireo_sync_export(db, cat, since_seq, pos[4], &st);
         vireo_close(db);
-        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); return 1; }
+        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); goto out; }
         printf("exported=%llu max_seq=%llu bytes=%llu\n",
                (unsigned long long)st.exported, (unsigned long long)st.max_seq,
                (unsigned long long)st.bundle_bytes);
-        return 0;
+        rc = 0;
+        goto out;
     }
 
-    if (strcmp(cmd, "sync-verify") == 0 && argc >= 3) {
+    if (strcmp(cmd, "sync-verify") == 0 && npos >= 2) {
         vireo_sync_stats_t st;
-        int err = vireo_sync_verify(argv[2], &st);
-        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); return 1; }
+        int err = vireo_sync_verify(pos[1], &st);
+        if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); goto out; }
         printf("valid=1 records=%llu max_seq=%llu bytes=%llu\n",
                (unsigned long long)st.exported, (unsigned long long)st.max_seq,
                (unsigned long long)st.bundle_bytes);
-        return 0;
+        rc = 0;
+        goto out;
     }
 
-    if (strcmp(cmd, "sync-import") == 0 && argc >= 4) {
+    if (strcmp(cmd, "sync-import") == 0 && npos >= 3) {
         vireo_db *db = NULL;
-        if (open_db(argv[2], VIREO_OPEN_CREATE, &db) != VIREO_OK) return 1;
+        if (open_db(pos[1], VIREO_OPEN_CREATE, &opts, &db) != VIREO_OK) goto out;
         vireo_sync_stats_t st;
-        int err = vireo_sync_import(db, argv[3], &st);
+        int err = vireo_sync_import(db, pos[2], &st);
         vireo_close(db);
         printf("imported=%llu skipped_dup=%llu failed=%llu status=%s\n",
                (unsigned long long)st.imported, (unsigned long long)st.skipped_dup,
                (unsigned long long)st.failed, vireo_strerror(err));
-        return err == VIREO_OK ? 0 : 1;
+        rc = err == VIREO_OK ? 0 : 1;
+        goto out;
     }
 
     print_usage(argv[0]);
-    return 1;
+
+out:
+    vireo_guard_zeroize(&opts.key, sizeof(opts.key));
+    vireo_guard_zeroize(&opts.new_key, sizeof(opts.new_key));
+    return rc;
 }

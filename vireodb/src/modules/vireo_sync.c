@@ -233,14 +233,15 @@ int vireo_sync_export(vireo_db *db,
             vireo_record_free_decoded(&rec);
             continue;
         }
+        uint64_t rseq = rec.seq;
         uint8_t *enc = NULL;
         size_t enc_len = 0;
         vireo_record_t to_enc = rec;
         if (to_enc.idempotency_key == 0) {
             /* Preserve deterministic source identity for idempotent import. */
-            to_enc.idempotency_key = rec.seq;
+            to_enc.idempotency_key = rseq;
         }
-        err = vireo_record_encode(&to_enc, rec.seq, rec.ts_ms, VIREO_SYNC_MAX_REC,
+        err = vireo_record_encode(&to_enc, rseq, rec.ts_ms, VIREO_SYNC_MAX_REC,
                                   0, NULL, NULL, &enc, &enc_len);
         vireo_record_free_decoded(&rec);
         if (err != VIREO_OK) break;
@@ -256,8 +257,8 @@ int vireo_sync_export(vireo_db *db,
         if (err != VIREO_OK) break;
 
         payload_len += 4u + (uint64_t)enc_len + 4u;
-        if (exported == 0 || rec.seq < min_seq) min_seq = rec.seq;
-        if (rec.seq > max_seq) max_seq = rec.seq;
+        if (exported == 0 || rseq < min_seq) min_seq = rseq;
+        if (rseq > max_seq) max_seq = rseq;
         exported++;
     }
     vireo_cursor_close(cur);
