@@ -452,7 +452,7 @@ const char *vireo_strerror(int err);
 /** Classify whether an error is retryable, caller bug, or fatal. */
 vireo_err_class_t vireo_error_class(int err);
 
-/** Return library version string (e.g. "0.2.0"). */
+/** Return library version string (e.g. "0.3.0"). */
 const char *vireo_version(void);
 
 /**

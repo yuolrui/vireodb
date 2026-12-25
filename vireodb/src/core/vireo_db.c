@@ -1736,6 +1736,12 @@ static int copy_tree_recursive(const char *src, const char *dst, uint32_t dir_mo
 
 int vireo_internal_backup(vireo_db *db, const char *dest_dir) {
     if (!db || !dest_dir || !vireo_os_path_is_safe(dest_dir)) return VIREO_ERR_INVALID_ARG;
+    size_t rlen = strlen(db->root_dir);
+    while (rlen > 1 && db->root_dir[rlen - 1] == '/') rlen--;
+    if (strncmp(dest_dir, db->root_dir, rlen) == 0 &&
+        (dest_dir[rlen] == '\0' || dest_dir[rlen] == '/')) {
+        return VIREO_ERR_INVALID_ARG;
+    }
 
     int err = vireo_db_lock_write(db);
     if (err != VIREO_OK) return err;

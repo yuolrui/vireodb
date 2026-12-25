@@ -250,7 +250,13 @@ static void handle_client(vireo_ipc_server *srv, int cfd) {
                 (void)send_status_reply(cfd, op, qerr, NULL, 0);
                 break;
             }
-            size_t cap = srv->cfg.max_msg_bytes;
+            if (srv->cfg.max_msg_bytes < 8u) {
+                vireo_free_result(&res);
+                (void)send_status_reply(cfd, op, VIREO_ERR_TOO_LARGE, NULL, 0);
+                break;
+            }
+            /* Reserve 4 bytes for the status code prepended by send_status_reply(). */
+            size_t cap = (size_t)srv->cfg.max_msg_bytes - 4u;
             uint8_t *buf = (uint8_t *)malloc(cap);
             if (!buf) {
                 vireo_free_result(&res);
@@ -455,6 +461,12 @@ static int client_rpc(const char *socket_path,
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", socket_path);
 
+    struct timeval tv;
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         int e = vireo_os_errno_to_vireo(errno);
         close(fd);
@@ -556,6 +568,7 @@ int vireo_ipc_client_query_recent(const char *socket_path,
     if (!socket_path || !result) return VIREO_ERR_INVALID_ARG;
     memset(result, 0, sizeof(*result));
     size_t cat_len = category ? strlen(category) : 0u;
+    if (cat_len > VIREO_IPC_MAX_MSG_LEN - 8u) return VIREO_ERR_TOO_LARGE;
     size_t cap = 8u + cat_len;
     uint8_t *req = (uint8_t *)malloc(cap);
     if (!req) return VIREO_ERR_NO_MEMORY;

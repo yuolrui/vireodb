@@ -72,9 +72,31 @@ int vireo_check_upgrade(const char *db_path, vireo_upgrade_report_t *report) {
     return VIREO_OK;
 }
 
+static int copy_file_atomic(const char *src, const char *dst, uint32_t mode) {
+    char tmp[VIREO_MAX_PATH_LEN];
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", dst);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) return VIREO_ERR_TOO_LARGE;
+    int err = vireo_os_copy_file(src, tmp, mode);
+    if (err != VIREO_OK) {
+        (void)vireo_os_unlink(tmp);
+        return err;
+    }
+    err = vireo_os_rename(tmp, dst);
+    if (err != VIREO_OK) {
+        (void)vireo_os_unlink(tmp);
+        return err;
+    }
+    return VIREO_OK;
+}
+
 int vireo_backup_metadata(vireo_db *db, const char *dest_dir) {
     if (!db || !dest_dir || !vireo_os_path_is_safe(dest_dir)) {
         return VIREO_ERR_INVALID_ARG;
+    }
+
+    if (!db->read_only) {
+        int ferr = vireo_flush(db, 1);
+        if (ferr != VIREO_OK) return ferr;
     }
 
     char manifest_dir[VIREO_MAX_PATH_LEN];
@@ -98,14 +120,14 @@ int vireo_backup_metadata(vireo_db *db, const char *dest_dir) {
     err = vireo_os_join_path(src, sizeof(src), db->root_dir, "meta.json");
     if (err == VIREO_OK) err = vireo_os_join_path(dst, sizeof(dst), dest_dir, "meta.json");
     if (err == VIREO_OK && vireo_os_file_exists(src)) {
-        err = vireo_os_copy_file(src, dst, db->cfg.file_mode);
+        err = copy_file_atomic(src, dst, db->cfg.file_mode);
     }
 
     if (err == VIREO_OK) {
         err = vireo_os_join_path(src, sizeof(src), db->root_dir, "manifest/partitions.idx");
         if (err == VIREO_OK) err = vireo_os_join_path(dst, sizeof(dst), dest_dir, "manifest/partitions.idx");
         if (err == VIREO_OK && vireo_os_file_exists(src)) {
-            err = vireo_os_copy_file(src, dst, db->cfg.file_mode);
+            err = copy_file_atomic(src, dst, db->cfg.file_mode);
         }
     }
 
@@ -118,7 +140,7 @@ int vireo_backup_metadata(vireo_db *db, const char *dest_dir) {
         err = vireo_os_join_path(src, sizeof(src), db->root_dir, rel);
         if (err == VIREO_OK) err = vireo_os_join_path(dst, sizeof(dst), dest_dir, rel);
         if (err == VIREO_OK && vireo_os_file_exists(src)) {
-            err = vireo_os_copy_file(src, dst, db->cfg.file_mode);
+            err = copy_file_atomic(src, dst, db->cfg.file_mode);
         }
     }
 

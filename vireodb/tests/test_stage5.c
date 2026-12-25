@@ -312,7 +312,34 @@ static void test_vireo_ipc_uds(void) {
     assert(vireo_ipc_client_health(sock, &h) == VIREO_OK);
     assert(h.status == VIREO_HEALTH_OK);
 
+    /* Guard against self-recursive backup into db_dir or its subdirectory */
+    assert(vireo_backup(db, db_dir) == VIREO_ERR_INVALID_ARG);
+    assert(vireo_backup(db, "/tmp/vireo_s5_ipc_db/nested_bak") == VIREO_ERR_INVALID_ARG);
+
     assert(vireo_ipc_server_stop(srv) == VIREO_OK);
+
+    /* Verify SO_PEERCRED UID rejection */
+    icfg.allowed_uid = (uint32_t)geteuid() + 1u;
+    assert(vireo_ipc_server_start(db, sock, &icfg, &srv) == VIREO_OK);
+    assert(vireo_ipc_client_ping(sock, ver, sizeof(ver)) == VIREO_ERR_PERMISSION);
+    assert(vireo_ipc_server_stop(srv) == VIREO_OK);
+
+    /* Verify IPC_OP_QUERY_RECENT respects max_msg_bytes including the 4-byte status header */
+    icfg.allowed_uid = (uint32_t)geteuid();
+    icfg.max_msg_bytes = 256u;
+    assert(vireo_ipc_server_start(db, sock, &icfg, &srv) == VIREO_OK);
+    char bigmsg[120];
+    memset(bigmsg, 'X', sizeof(bigmsg) - 1);
+    bigmsg[sizeof(bigmsg) - 1] = '\0';
+    r.message = bigmsg;
+    for (int i = 0; i < 4; i++) {
+        assert(vireo_insert(db, &r) == VIREO_OK);
+    }
+    assert(vireo_ipc_client_query_recent(sock, "audit", 4, &res) == VIREO_OK);
+    assert(res.count >= 1 && res.count < 4);
+    vireo_free_result(&res);
+    assert(vireo_ipc_server_stop(srv) == VIREO_OK);
+
     assert(vireo_close(db) == VIREO_OK);
     rm_tree(db_dir);
     printf("[PASS] VireoIPC local AF_UNIX server/client + SO_PEERCRED UID guard\n");
