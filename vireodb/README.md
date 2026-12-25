@@ -49,7 +49,8 @@ vireodb/
 │   └── test_bench.c
 └── docs/
     ├── architecture.md
-    └── operations.md
+    ├── operations.md
+    └── benchmark_report.md
 ```
 
 ## 构建与测试

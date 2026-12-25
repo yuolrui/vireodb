@@ -4,52 +4,141 @@
 #include "vireo_os.h"
 
 #include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
-int main(void) {
-    const char *dir = "/tmp/vireo_bench_db";
+static void rm_rf(const char *dir) {
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
     int rc = system(cmd);
     (void)rc;
+}
 
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a;
+    uint64_t y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static double avg_us(const uint64_t *samples, size_t n) {
+    if (n == 0) return 0.0;
+    double sum = 0.0;
+    for (size_t i = 0; i < n; i++) sum += (double)samples[i];
+    return sum / (double)n;
+}
+
+static uint64_t pct_us(uint64_t *samples, size_t n, double p) {
+    if (n == 0) return 0;
+    qsort(samples, n, sizeof(samples[0]), cmp_u64);
+    size_t idx = (size_t)((double)(n - 1) * p);
+    if (idx >= n) idx = n - 1;
+    return samples[idx];
+}
+
+static void fill_audit_rec(vireo_record_t *r, size_t g, int64_t base_ts,
+                           char devs[16][16], const char *msg) {
+    memset(r, 0, sizeof(*r));
+    r->category = "audit";
+    r->ts_ms = base_ts + (int64_t)g * 10LL;
+    r->level = (uint8_t)(g % 5);
+    r->event_type = (uint32_t)(1000 + (g % 10));
+    r->device_id = devs[g % 16];
+    r->src_ip = "192.168.10.25";
+    r->dst_ip = "203.0.113.42";
+    r->action = (g % 3 == 0) ? "DENY" : "ALLOW";
+    r->policy = "edge-default";
+    r->user = "netops";
+    r->message = msg;
+}
+
+static void bench_single_writes(const char *dir, vireo_sync_mode_t mode,
+                                size_t count, const char *label) {
+    rm_rf(dir);
     vireo_config_t cfg;
     vireo_config_init(&cfg);
-    cfg.sync_mode = VIREO_SYNC_BATCH;
+    cfg.sync_mode = mode;
     cfg.write_buffer_bytes = 256u * 1024u;
     cfg.max_batch_records = 256u;
 
     vireo_db *db = NULL;
     assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
 
-    const size_t N = 10000;
+    uint64_t *lat = (uint64_t *)calloc(count, sizeof(uint64_t));
+    assert(lat != NULL);
+    char devs[16][16];
+    for (int i = 0; i < 16; i++) snprintf(devs[i], sizeof(devs[i]), "fw-%02d", i);
+    const char *msg = "firewall policy matched outbound session; src_port=54321 dst_port=443 proto=TCP bytes=1840";
+    int64_t base_ts = 1760000000000LL;
+
+    uint64_t t_all0 = vireo_os_now_mono_us();
+    for (size_t i = 0; i < count; i++) {
+        vireo_record_t r;
+        fill_audit_rec(&r, i, base_ts, devs, msg);
+        uint64_t t0 = vireo_os_now_mono_us();
+        assert(vireo_insert(db, &r) == VIREO_OK);
+        lat[i] = vireo_os_now_mono_us() - t0;
+    }
+    assert(vireo_flush(db, 1) == VIREO_OK);
+    uint64_t t_all1 = vireo_os_now_mono_us();
+
+    vireo_stats_t st;
+    assert(vireo_get_stats(db, &st) == VIREO_OK);
+
+    double avg = avg_us(lat, count);
+    uint64_t p99 = pct_us(lat, count, 0.99);
+    double total_sec = (double)(t_all1 - t_all0) / 1e6;
+    printf("  Single write %-10s : %.0f rec/s | avg=%.1f us | p99=%llu us | fsyncs=%llu (n=%zu)\n",
+           label, (double)count / total_sec, avg, (unsigned long long)p99,
+           (unsigned long long)st.fsync_count, count);
+
+    free(lat);
+    assert(vireo_close(db) == VIREO_OK);
+    rm_rf(dir);
+}
+
+static void bench_batch_and_queries(const char *dir, int encrypted,
+                                    int enable_field_index,
+                                    size_t total_records,
+                                    int64_t base_ts,
+                                    uint64_t part_max_records,
+                                    int run_archive_and_reopen) {
+    rm_rf(dir);
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.sync_mode = VIREO_SYNC_BATCH;
+    cfg.write_buffer_bytes = 256u * 1024u;
+    cfg.max_batch_records = 256u;
+    cfg.enable_field_index = enable_field_index;
+    cfg.partition_max_records = part_max_records;
+    cfg.max_file_bytes = 16u * 1024u * 1024u;
+    if (encrypted) {
+        cfg.open_flags |= VIREO_OPEN_ENCRYPTED;
+        cfg.has_encryption_key = 1;
+        cfg.encryption_key.key_id = 1;
+        for (size_t i = 0; i < 32; i++) cfg.encryption_key.bytes[i] = (uint8_t)(0xA5u ^ i);
+    }
+
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+
     const size_t BATCH = 250;
     vireo_record_t *recs = (vireo_record_t *)calloc(BATCH, sizeof(*recs));
+    assert(recs != NULL);
     char devs[16][16];
     for (int i = 0; i < 16; i++) snprintf(devs[i], sizeof(devs[i]), "fw-%02d", i);
     const char *msg = "firewall policy matched outbound session; src_port=54321 dst_port=443 proto=TCP bytes=1840";
 
-    int64_t base_ts = 1760000000000LL;
     uint64_t t0 = vireo_os_now_mono_us();
     size_t written = 0;
-    while (written < N) {
-        size_t chunk = (N - written < BATCH) ? (N - written) : BATCH;
+    while (written < total_records) {
+        size_t chunk = (total_records - written < BATCH) ? (total_records - written) : BATCH;
         for (size_t i = 0; i < chunk; i++) {
-            size_t g = written + i;
-            memset(&recs[i], 0, sizeof(recs[i]));
-            recs[i].category = "audit";
-            recs[i].ts_ms = base_ts + (int64_t)g * 10LL;
-            recs[i].level = (uint8_t)(g % 5);
-            recs[i].event_type = (uint32_t)(1000 + (g % 10));
-            recs[i].device_id = devs[g % 16];
-            recs[i].src_ip = "192.168.10.25";
-            recs[i].dst_ip = "203.0.113.42";
-            recs[i].action = (g % 3 == 0) ? "DENY" : "ALLOW";
-            recs[i].policy = "edge-default";
-            recs[i].user = "netops";
-            recs[i].message = msg;
+            fill_audit_rec(&recs[i], written + i, base_ts, devs, msg);
         }
         size_t ok = 0;
         assert(vireo_insert_batch(db, recs, chunk, NULL, &ok) == VIREO_OK);
@@ -57,13 +146,42 @@ int main(void) {
     }
     assert(vireo_flush(db, 1) == VIREO_OK);
     uint64_t t1 = vireo_os_now_mono_us();
+    free(recs);
 
-    /* Time range + device filter query */
+    vireo_stats_t st;
+    assert(vireo_get_stats(db, &st) == VIREO_OK);
+
+    double write_sec = (double)(t1 - t0) / 1e6;
+    if (run_archive_and_reopen) {
+        printf("  Batch write %-11s : %.0f rec/s (%.2f ms total) | data=%llu B | logical=%llu B | amp=%.2fx | mem_peak=%zu B | fds=%u/%u | fsyncs=%llu\n",
+               encrypted ? "encrypted" : "plaintext",
+               (double)total_records / write_sec,
+               (double)(t1 - t0) / 1e3,
+               (unsigned long long)st.total_data_bytes,
+               (unsigned long long)st.write_bytes,
+               st.write_bytes > 0 ? (double)st.total_data_bytes / (double)st.write_bytes : 0.0,
+               st.memory_peak_bytes,
+               st.open_fds, st.open_fd_limit,
+               (unsigned long long)st.fsync_count);
+    }
+
+    assert(vireo_close(db) == VIREO_OK);
+
+    /* Reopen to measure recovery latency and get a cold page cache */
+    uint64_t r0 = vireo_os_now_mono_us();
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+    uint64_t r1 = vireo_os_now_mono_us();
+    if (run_archive_and_reopen) {
+        printf("  Reopen %-16s : %.2f ms\n",
+               encrypted ? "(encrypted)" : "(plaintext)",
+               (double)(r1 - r0) / 1e3);
+    }
+
     vireo_query_t q;
     memset(&q, 0, sizeof(q));
     q.category = "audit";
     q.has_start_ts = 1; q.start_ts_ms = base_ts + 20000;
-    q.has_end_ts = 1;   q.end_ts_ms = base_ts + 40000;
+    q.has_end_ts = 1;   q.end_ts_ms = base_ts + 60000;
     q.device_id = "fw-03";
     q.limit = 200;
 
@@ -71,33 +189,225 @@ int main(void) {
     uint64_t q0 = vireo_os_now_mono_us();
     assert(vireo_query(db, &q, &res) == VIREO_OK);
     uint64_t q1 = vireo_os_now_mono_us();
+    vireo_stats_t st_cold;
+    assert(vireo_get_stats(db, &st_cold) == VIREO_OK);
+    size_t cold_count = res.count;
+    uint64_t cold_scanned = res.scanned_records;
+    uint64_t cold_pruned = res.pruned_partitions;
+    vireo_free_result(&res);
 
+    uint64_t q2 = vireo_os_now_mono_us();
+    assert(vireo_query(db, &q, &res) == VIREO_OK);
+    uint64_t q3 = vireo_os_now_mono_us();
+    vireo_stats_t st_hot;
+    assert(vireo_get_stats(db, &st_hot) == VIREO_OK);
+    vireo_free_result(&res);
+
+    if (run_archive_and_reopen && !encrypted) {
+        printf("  Query cold cache        : %.2f ms (matched=%zu scanned=%llu pruned=%llu hits=%llu misses=%llu)\n",
+               (double)(q1 - q0) / 1e3, cold_count,
+               (unsigned long long)cold_scanned, (unsigned long long)cold_pruned,
+               (unsigned long long)st_cold.cache_hits, (unsigned long long)st_cold.cache_misses);
+        printf("  Query hot cache         : %.2f ms (delta_hits=%llu delta_misses=%llu)\n",
+               (double)(q3 - q2) / 1e3,
+               (unsigned long long)(st_hot.cache_hits - st_cold.cache_hits),
+               (unsigned long long)(st_hot.cache_misses - st_cold.cache_misses));
+    } else if (!run_archive_and_reopen) {
+        printf("  Query %-17s : cold=%.2f ms hot=%.2f ms (matched=%zu scanned=%llu pruned=%llu)\n",
+               enable_field_index ? "(indexed)" : "(no-field-idx)",
+               (double)(q1 - q0) / 1e3, (double)(q3 - q2) / 1e3,
+               cold_count, (unsigned long long)cold_scanned, (unsigned long long)cold_pruned);
+    }
+
+    if (run_archive_and_reopen && !encrypted) {
+        /* Cursor pagination benchmark (pages of 100 across full time window) */
+        vireo_query_t pq;
+        memset(&pq, 0, sizeof(pq));
+        pq.category = "audit";
+        pq.has_start_ts = 1; pq.start_ts_ms = base_ts;
+        pq.has_end_ts = 1;   pq.end_ts_ms = base_ts + (int64_t)total_records * 10LL;
+        pq.device_id = "fw-03";
+        pq.limit = 100;
+
+        uint64_t p0 = vireo_os_now_mono_us();
+        size_t pages = 0, total_rows = 0;
+        for (;;) {
+            vireo_result_t pr;
+            assert(vireo_query(db, &pq, &pr) == VIREO_OK);
+            total_rows += pr.count;
+            pages++;
+            int more = pr.has_more;
+            pq.use_cursor = 1;
+            pq.cursor_part_id = pr.next_part_id;
+            pq.cursor_offset = pr.next_offset;
+            pq.cursor_seq = pr.next_seq;
+            vireo_free_result(&pr);
+            if (!more || pages > 100) break;
+        }
+        uint64_t p1 = vireo_os_now_mono_us();
+        printf("  Cursor pagination (100) : %.2f ms total (%zu pages, %zu rows, %.2f ms/page)\n",
+               (double)(p1 - p0) / 1e3, pages, total_rows,
+               pages > 0 ? ((double)(p1 - p0) / 1e3) / (double)pages : 0.0);
+
+        /* Archive compression ratio on sealed partition */
+        vireo_partition_info_t parts[32];
+        size_t pcount = 0;
+        assert(vireo_list_partitions(db, parts, 32, &pcount) == VIREO_OK);
+        for (size_t i = 0; i < pcount; i++) {
+            if (parts[i].state == VIREO_PART_SEALED && parts[i].physical_bytes > 0) {
+                uint64_t raw_bytes = parts[i].physical_bytes;
+                uint64_t a0 = vireo_os_now_mono_us();
+                assert(vireo_archive_partition(db, parts[i].id) == VIREO_OK);
+                uint64_t a1 = vireo_os_now_mono_us();
+                vireo_stats_t sta;
+                assert(vireo_get_stats(db, &sta) == VIREO_OK);
+                printf("  Archive compression     : %llu B -> %llu B (ratio=%.2fx, %.1f%% saved, %.2f ms)\n",
+                       (unsigned long long)raw_bytes,
+                       (unsigned long long)sta.total_archive_bytes,
+                       sta.total_archive_bytes > 0 ? (double)raw_bytes / (double)sta.total_archive_bytes : 0.0,
+                       raw_bytes > 0 ? (1.0 - (double)sta.total_archive_bytes / (double)raw_bytes) * 100.0 : 0.0,
+                       (double)(a1 - a0) / 1e3);
+                break;
+            }
+        }
+    }
+
+    assert(vireo_close(db) == VIREO_OK);
+    rm_rf(dir);
+}
+
+/* ---------------- Short Concurrent Soak Test ---------------- */
+
+typedef struct soak_ctx {
+    vireo_db *db;
+    atomic_int stop;
+    atomic_int errors;
+    atomic_uint_fast64_t writes;
+    atomic_uint_fast64_t queries;
+    atomic_uint_fast64_t maints;
+} soak_ctx_t;
+
+static void *soak_writer(void *arg) {
+    soak_ctx_t *ctx = (soak_ctx_t *)arg;
+    char devs[16][16];
+    for (int i = 0; i < 16; i++) snprintf(devs[i], sizeof(devs[i]), "fw-%02d", i);
+    const char *msg = "soak audit event; proto=UDP dst_port=53 action=ALLOW";
+    int64_t base_ts = 1760000000000LL;
+    size_t seq_i = 0;
+    while (!atomic_load(&ctx->stop)) {
+        vireo_record_t batch[16];
+        for (int i = 0; i < 16; i++) {
+            fill_audit_rec(&batch[i], seq_i++, base_ts, devs, msg);
+        }
+        size_t ok = 0;
+        int err = vireo_insert_batch(ctx->db, batch, 16, NULL, &ok);
+        if (err != VIREO_OK) {
+            atomic_fetch_add(&ctx->errors, 1);
+            break;
+        }
+        atomic_fetch_add(&ctx->writes, ok);
+        struct timespec ts = {0, 2000000L}; /* 2 ms */
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+static void *soak_reader(void *arg) {
+    soak_ctx_t *ctx = (soak_ctx_t *)arg;
+    while (!atomic_load(&ctx->stop)) {
+        vireo_result_t res;
+        int err = vireo_query_recent(ctx->db, "audit", 50, &res);
+        if (err != VIREO_OK) {
+            atomic_fetch_add(&ctx->errors, 1);
+            break;
+        }
+        vireo_free_result(&res);
+        atomic_fetch_add(&ctx->queries, 1);
+        struct timespec ts = {0, 3000000L}; /* 3 ms */
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+static void bench_concurrent_soak(const char *dir) {
+    rm_rf(dir);
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.sync_mode = VIREO_SYNC_BATCH;
+    cfg.partition_max_records = 500;
+    cfg.write_buffer_bytes = 64u * 1024u;
+    cfg.max_memory_bytes = 8u * 1024u * 1024u;
+
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+
+    soak_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.db = db;
+    atomic_init(&ctx.stop, 0);
+    atomic_init(&ctx.errors, 0);
+    atomic_init(&ctx.writes, 0);
+    atomic_init(&ctx.queries, 0);
+    atomic_init(&ctx.maints, 0);
+
+    pthread_t wt, rt1, rt2;
+    assert(pthread_create(&wt, NULL, soak_writer, &ctx) == 0);
+    assert(pthread_create(&rt1, NULL, soak_reader, &ctx) == 0);
+    assert(pthread_create(&rt2, NULL, soak_reader, &ctx) == 0);
+
+    uint64_t t0 = vireo_os_now_mono_us();
+    while (vireo_os_now_mono_us() - t0 < 1500000ULL) {
+        struct timespec ts = {0, 150000000L}; /* 150 ms */
+        nanosleep(&ts, NULL);
+        if (vireo_run_maintenance(db) != VIREO_OK) {
+            atomic_fetch_add(&ctx.errors, 1);
+            break;
+        }
+        atomic_fetch_add(&ctx.maints, 1);
+    }
+    atomic_store(&ctx.stop, 1);
+    pthread_join(wt, NULL);
+    pthread_join(rt1, NULL);
+    pthread_join(rt2, NULL);
+
+    assert(vireo_flush(db, 1) == VIREO_OK);
     vireo_stats_t st;
     assert(vireo_get_stats(db, &st) == VIREO_OK);
+    assert(atomic_load(&ctx.errors) == 0);
+    assert(st.memory_used_bytes <= st.memory_limit_bytes);
+    assert(st.open_fds <= st.open_fd_limit);
 
-    double write_sec = (double)(t1 - t0) / 1e6;
-    double q_ms = (double)(q1 - q0) / 1e3;
-    printf("VireoDB Benchmark (%zu realistic audit records):\n", N);
-    printf("  Batch write throughput : %.0f rec/s (%.2f ms total)\n",
-           (double)N / write_sec, (double)(t1 - t0) / 1e3);
-    printf("  Filtered query latency : %.2f ms (matched=%zu scanned=%llu)\n",
-           q_ms, res.count, (unsigned long long)res.scanned_records);
-    printf("  Storage & memory       : data=%llu B, mem_peak=%zu B, fsyncs=%llu\n",
-           (unsigned long long)st.total_data_bytes, st.memory_peak_bytes,
-           (unsigned long long)st.fsync_count);
+    printf("  Soak (1.5s, 1W+2R+M)    : writes=%llu queries=%llu maints=%llu errors=%d mem_peak=%zu/%zu B fds=%u/%u\n",
+           (unsigned long long)atomic_load(&ctx.writes),
+           (unsigned long long)atomic_load(&ctx.queries),
+           (unsigned long long)atomic_load(&ctx.maints),
+           atomic_load(&ctx.errors),
+           st.memory_peak_bytes, st.memory_limit_bytes,
+           st.open_fds, st.open_fd_limit);
 
-    vireo_free_result(&res);
-    free(recs);
     assert(vireo_close(db) == VIREO_OK);
+    rm_rf(dir);
+}
 
-    /* Measure reopen recovery time */
-    uint64_t r0 = vireo_os_now_mono_us();
-    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
-    uint64_t r1 = vireo_os_now_mono_us();
-    printf("  Reopen latency         : %.2f ms\n", (double)(r1 - r0) / 1e3);
-    assert(vireo_close(db) == VIREO_OK);
+int main(void) {
+    printf("VireoDB %s Benchmark & Soak Suite:\n", vireo_version());
 
-    rc = system(cmd);
-    (void)rc;
+    /* 1. Single-record write latency (avg & p99) */
+    bench_single_writes("/tmp/vireo_bench_sfull", VIREO_SYNC_FULL, 200, "SYNC_FULL");
+    bench_single_writes("/tmp/vireo_bench_sbatch", VIREO_SYNC_BATCH, 2000, "SYNC_BATCH");
+
+    /* 2. Batch write throughput, reopen, cold/hot query, pagination, archive ratio */
+    int64_t base_ts = 1760000000000LL;
+    bench_batch_and_queries("/tmp/vireo_bench_plain", 0, 1, 10000, base_ts, 2000, 1);
+    bench_batch_and_queries("/tmp/vireo_bench_enc",   1, 1, 10000, base_ts, 2000, 1);
+
+    /* 3. Indexed vs unindexed scan comparison (same 10,000-record partitioned dataset) */
+    bench_batch_and_queries("/tmp/vireo_bench_idx1", 0, 1, 10000, base_ts, 2000, 0);
+    bench_batch_and_queries("/tmp/vireo_bench_idx0", 0, 0, 10000, base_ts, 2000, 0);
+
+    /* 4. Concurrent writer + readers + maintenance soak check */
+    bench_concurrent_soak("/tmp/vireo_bench_soak");
+
+    printf("Benchmark suite completed successfully.\n");
     return 0;
 }

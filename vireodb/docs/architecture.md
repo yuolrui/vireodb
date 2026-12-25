@@ -1,65 +1,73 @@
-# VireoDB 架构设计文档（v0.2）
+# VireoDB 架构设计文档（v0.3.0）
 
-> 本文档对应 [VireoDB-技术方案.md](../../upload/VireoDB-技术方案.md) 第 19 节的全部设计项，并与 `src/` 实际实现保持一致。
+> 本文档与 `vireodb/` 分层源码实现及 [operations.md](operations.md)、[benchmark_report.md](benchmark_report.md) 保持一致。
 
-## 1. 总体架构与模块职责
+## 1. 总体架构与分层目录
 
 ```text
-┌──────────────────────────────────────────────────────────┐
-│ 公开 API 层：include/vireodb.h, src/vireo_api.c           │
-│ 句柄管理、参数校验、错误码映射、配置默认值、日志入口        │
-├──────────────────────────────────────────────────────────┤
-│ 查询与统计层：src/vireo_query.{h,c}, src/vireo_index.{h,c}│
-│ 分区裁剪、块统计过滤、稀疏/字段索引、流式游标、分页、聚合    │
-├──────────────────────────────────────────────────────────┤
-│ 事务与恢复层：src/vireo_wal.{h,c}                         │
-│ 分段 WAL、提交协议、fsync 策略、启动重放、损坏尾部隔离      │
-├──────────────────────────────────────────────────────────┤
-│ 分区与存储层：src/vireo_manifest.{h,c},                   │
-│               src/vireo_partition.{h,c},                 │
-│               src/vireo_archive.{h,c}                    │
-│ 目录结构、状态机、原子 manifest、.vdb/.idx 文件、压缩归档   │
-├──────────────────────────────────────────────────────────┤
-│ 记录编码与校验层：src/vireo_record.{h,c},                 │
-│                   src/vireo_crc.{h,c}                    │
-│ 定长+变长 TLV 记录编解码、未知字段保留、CRC32、SHA-256 链  │
-├──────────────────────────────────────────────────────────┤
-│ 缓存与内存层：src/vireo_mem.{h,c}, src/vireo_cache.{h,c}  │
-│ 硬上限内存追踪器、写批缓冲、LRU 块缓存（命中/淘汰统计）     │
-├──────────────────────────────────────────────────────────┤
-│ 系统适配层：src/vireo_os.{h,c}                            │
-│ POSIX IO、原子替换+dirfsync、fcntl 锁、statvfs、时钟、     │
-│ 路径穿越校验、权限控制、限速日志、故障注入点               │
-└──────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────┐
+│ 公开 API 与工具层                                                │
+│ include/vireodb.h, src/core/vireo_api.c, tools/vireoctl.c       │
+│ 句柄管理、参数校验、错误码分类、CLI 运维/巡检/抢救/轮换密钥        │
+├────────────────────────────────────────────────────────────────┤
+│ 可选扩展模块层 (src/modules/)                                    │
+│ vireo_crypto.{h,c} (VireoGuard) | vireo_sync.c (VireoSync)     │
+│ vireo_upgrade.c (升级/备份)      | vireo_ipc.c (AF_UNIX IPC)     │
+├────────────────────────────────────────────────────────────────┤
+│ 核心编排层 (src/core/vireo_db.{h,c})                             │
+│ 并发控制、快照引用计数、写入/刷新/滚动/归档/密钥轮换/抢救模式       │
+├────────────────────────────────────────────────────────────────┤
+│ 查询与索引层 (src/query/)                                        │
+│ vireo_index.{h,c}, vireo_query.c                               │
+│ 分区裁剪、块统计过滤、稀疏/字段索引、流式游标、分页、聚合、归档读   │
+├────────────────────────────────────────────────────────────────┤
+│ 事务与恢复层 (src/wal/vireo_wal.{h,c})                           │
+│ 分段 WAL、加密/校验帧、fsync 策略、启动重放、损坏尾部截断隔离      │
+├────────────────────────────────────────────────────────────────┤
+│ 存储与编码层 (src/storage/)                                      │
+│ vireo_manifest.{h,c}, vireo_partition.{h,c},                   │
+│ vireo_archive.{h,c}, vireo_record.{h,c}                        │
+│ 状态机、原子 manifest、.vdb/.idx 文件、LZ77 归档、TLV 记录编解码   │
+├────────────────────────────────────────────────────────────────┤
+│ 公共基础层 (src/common/)                                         │
+│ vireo_crc.{h,c}, vireo_mem.{h,c}, vireo_cache.{h,c}            │
+│ CRC32/SHA-256、内存硬上限追踪器、LRU 块缓存（加密模式自动擦除）     │
+├────────────────────────────────────────────────────────────────┤
+│ 系统适配层 (src/platform/vireo_os.{h,c})                         │
+│ POSIX IO、原子替换+dirfsync、fcntl 锁、statvfs、时钟、           │
+│ 路径穿越校验、权限控制、限速日志、确定性故障注入点                  │
+└────────────────────────────────────────────────────────────────┘
 ```
 
-### 第三方依赖说明
+### 第三方依赖与构建
 
-- **无外部第三方库依赖**。仅使用 C11 标准库、POSIX 系统接口与 `pthread`。
-- 压缩归档使用内置的纯 C11 LZ77/字面量压缩容器（`.vdb.vza`），包含原始元数据、压缩/解压 CRC32 与格式版本。
+- **零外部第三方库依赖**：仅依赖 C11 标准库、POSIX 接口与 `pthread`。
+- 压缩归档使用内置纯 C11 LZ77/字面量压缩容器（`.vdb.vza`），包含原始元数据、压缩/解压 CRC32 与格式版本。
+- 编译标准：`-std=c11 -Wall -Wextra -Werror -Wpedantic`；提供 `Makefile`（含 `-MMD -MP` 依赖追踪、`install`、`asan`、`bench`）、`CMakeLists.txt` 与 `vireodb.pc.in`。
 
-## 2. 磁盘目录结构、分区状态机与文件生命周期
+## 2. 磁盘目录结构与分区状态机
 
 ```text
 vireo_data/
-├── meta.json                    # 数据库级格式版本、创建时间、全局 seq、哈希链尾
+├── meta.json                    # 格式版本、创建时间、全局 seq、哈希链尾、is_encrypted、enc_key_id
+├── meta.json.bak                # meta.json 原子备份
 ├── manifest/
-│   ├── partitions.idx           # 文本分区清单（原子替换 + .bak 备份）
+│   ├── partitions.idx           # 分区清单索引（原子替换 + .bak 备份）
 │   └── partitions/
 │       └── p000001.json         # 单分区元数据（含 CRC32 校验）
 ├── wal/
-│   ├── wal-0001.log             # 分段追加 WAL
+│   ├── wal-0001.log             # 分段追加 WAL（支持可选 ChaCha20+HMAC-SHA256）
 │   └── wal-0001.idx             # WAL 段元数据/checkpoint 信息
 ├── data/
 │   ├── audit/
 │   │   ├── p000001_<ts>.vdb     # 顺序块分区数据文件
-│   │   └── p000001_<ts>.idx     # 稀疏时间索引 + 字段哈希倒排/统计索引
+│   │   └── p000001_<ts>.idx     # 稀疏时间索引 + 字段哈希/统计索引
 │   ├── events/
 │   └── metrics/
 ├── archive/
 │   └── audit/
 │       └── p000001_<ts>.vdb.vza # 内置 LZ77 压缩归档容器
-├── tmp/                         # 原子写、备份、解压查询临时文件（启动自动清理）
+├── tmp/                         # 原子写、备份、解压查询与密钥轮换暂存目录（启动自动清理）
 └── locks/
     └── vireo.lock               # 跨进程 fcntl 锁文件
 ```
@@ -72,112 +80,108 @@ CREATING -> ACTIVE -> SEALING -> SEALED -> ARCHIVING -> ARCHIVED
                                    └──────> PENDING_DELETE -> DELETED
 ```
 
-- `ACTIVE`：唯一可追加写入的活动分区（每数据类别最多一个）。
+- `ACTIVE`：每类目最多一个可追加活动分区。
 - `SEALED`：不可变只读分区，允许并发查询、建索引、归档与过期标记。
-- `ARCHIVED`：数据已压缩至 `archive/<cat>/`，查询时按需流式解压至内存/临时文件并校验 CRC32。
-- `PENDING_DELETE`：元数据先行持久化，拒绝新引用；待 `ref_count == 0` 后依次删除 `.idx`、`.vdb.vza`、`.vdb` 与 manifest。若中途断电，重启时自动续清残留文件。
+- `ARCHIVED`：已压缩至 `archive/<cat>/`，查询时使用按游标/请求隔离的临时文件（`qarch_p<id>_<ptr>.vdb`）透明解压并校验，避免并发读冲突。
+- `PENDING_DELETE`：持久化标记后拒绝新引用，待 `ref_count == 0` 后依次清理 `.idx`、`.vdb.vza`、`.vdb` 与 manifest；异常退出后启动时续清。
 
-## 3. 记录编码格式、块格式、校验和与版本兼容
+## 3. 二进制格式、校验和与版本兼容
 
 ### `.vdb` 分区文件布局
 
-| 区域 | 内容 |
-| --- | --- |
-| File Header (64B) | Magic (`VRDB`), format_version(1), partition_id, flags, created_ts_ms, category, header_crc32 |
-| Record Blocks (追加) | Block Header (48B: Magic `VBLK`, version, block_len, record_count, min_ts_ms, max_ts_ms, min_seq, max_seq, level_mask, payload_crc32) + 多条编码记录 |
-| Index Block (封存写入) | Magic `VIDX`, sparse_count, 稀疏条目(min_ts, min_seq, block_offset) |
-| Footer (64B, 封存写入) | Magic `VFTR`, version, record_count, logical_bytes, min_ts, max_ts, index_offset, index_len, footer_crc32 |
+| 区域 | 大小 | 内容 |
+| --- | --- | --- |
+| File Header | 64B (`VIREO_VDB_HDR_SIZE`) | Magic (`VRDB`), format_version, partition_id, flags, created_ts_ms, category, header_crc32 |
+| Record Blocks | 变长追加 | Block Header **56B** (`VIREO_BLK_HDR_SIZE`: Magic `VBLK`, version, block_len, record_count, min_ts_ms, max_ts_ms, min_seq, max_seq, level_mask, payload_crc32) + 记录载荷（明文或 VireoGuard 信封） |
+| Footer | 64B (`VIREO_VDB_FTR_SIZE`) | Magic (`VFTR`), version, record_count, logical_bytes, min_ts, max_ts, index_offset, index_len, footer_crc32 |
 
-- 若分区崩溃未封存，缺少 Footer 时恢复器按块扫描至最后合法 Record Block，不因尾部不完整丢失已提交块。
+- 若崩溃导致活动分区缺少 Footer，恢复扫描器按块推进至最后合法 Record Block。
 
-### 记录编码格式
+### 记录编码格式 (`VIREO_REC_*`)
 
 | 字段 | 说明 |
 | --- | --- |
-| Header (32B) | Magic (`VREC`), version(1), flags(bit0=hash_chain), payload_len, seq, ts_ms, event_type, level |
+| Header (32B) | Magic (`VREC`), version(1), flags (`HASH_CHAIN`/`IDEMPOTENCY`/`UNKNOWN_TLV`), payload_len, seq, ts_ms, event_type, level |
 | Payload | 长度前缀字段：category, device_id, src_ip, dst_ip, action, policy, result, user, session_id, request_id, message, idempotency_key |
 | Extras | `extra_count` + KV 列表（type + key_len + key + val_len + value） |
-| Audit Hash (可选) | 启用 `VIREO_OPEN_HASH_CHAIN` 时写入 `prev_hash[32]` + `record_hash[32]` (SHA-256) |
-| Unknown TLV | 保留旧版本未知扩展 TLV 字节，避免前向升级破坏 |
+| Audit Hash（可选） | 启用 `VIREO_OPEN_HASH_CHAIN` 时存储 `prev_hash[32]` + `record_hash[32]` (SHA-256) |
+| Unknown TLV | 透传保留未来扩展 TLV 字节，支持前向兼容 |
 | Trailer (4B) | 覆盖 Header + Payload 的 IEEE CRC32 |
 
-读取时严格先检查魔数、版本、长度边界与剩余字节，再校验 CRC32，绝不依赖 `\0` 终止符。
+### WAL 帧与归档容器格式
 
-## 4. WAL、刷盘顺序、崩溃恢复与损坏隔离
+- **WAL 帧**：Header **36B** (`VIREO_WAL_HDR_SIZE`: Magic `VWAL`, version, type=`DATA`/`COMMIT`/`CHECKPOINT`, frame_len, tx_id, part_id, seq) + payload（明文或 VireoGuard 信封） + Trailer **4B** CRC32。
+- **归档容器 (`.vdb.vza`)**：Header **64B** (`VIREO_ARCH_HDR_LEN`: Magic `VRZA`, version, 原始/压缩长度、原始元数据与 CRC32 校验字段) + 内置 LZ77 压缩流。
 
-### WAL 帧格式
+## 4. 事务提交、崩溃恢复与抢救模式
 
-- Magic `VWAL` (4B) | version (2B) | flags (2B: `BEGIN`/`DATA`/`COMMIT`/`CHECKPOINT`) | frame_len (4B) | tx_id (8B) | partition_id (8B) | seq (8B) | payload | crc32 (4B)
+### 写入与刷盘顺序
 
-### 写入与提交顺序
+1. 校验磁盘可用空间（低于 `min_free_disk_bytes` 降级只读并返回 `VIREO_ERR_DISK_FULL`）。
+2. 检测时钟回拨并记录告警，保持单调 `seq` 驱动顺序。
+3. 在 `meta_rwlock` 保护下分配 `seq`/`ts_ms` 并推进哈希链状态；若刷新失败，严格回滚 `last_seq`/`last_ts_ms`/`last_hash`，防止内存链尾超前于落盘数据。
+4. 先写 WAL `DATA` + `COMMIT` 帧并按策略 `fsync`，再追加 `.vdb` Record Block。
+5. 达到时间窗口/文件大小/记录数阈值时封存分区，生成 `.idx` 与 Footer。
+6. 原子更新分区 manifest、`partitions.idx` 与 `meta.json`（临时文件 + `fsync` + `rename` + `dirfsync`）。
+7. 推进 WAL checkpoint 并回收旧段。
 
-1. 检查磁盘剩余空间（低于 `min_free_disk_bytes` 进入保护只读模式并返回 `VIREO_ERR_DISK_FULL`）。
-2. 检查时钟回拨：若 `now_ms + margin < last_ts_ms`，记录告警指标并保留单调 `seq` 驱动顺序。
-3. 将批次写入 WAL 帧，写入 `COMMIT` 帧。
-4. `VIREO_SYNC_FULL` 下对 WAL `fsync`；`VIREO_SYNC_BATCH` 下达批上限/超时/close 时 `fsync`。
-5. 追加 Record Block 到活动分区 `.vdb`；需要时 `fsync`。
-6. 若满足时间窗口 / 文件大小 / 记录数阈值，封存分区并写 `.idx` + Footer。
-7. 原子更新 `manifest/partitions/pXXXXXX.json`、`manifest/partitions.idx`、`meta.json`（临时文件 + `fsync` + `rename` + `dirfsync`）。
-8. WAL checkpoint 标记已落盘 `tx_id`，必要时回收旧 WAL 段。
+### 启动恢复与 `VIREO_OPEN_SALVAGE_MODE`
 
-### 启动崩溃恢复
+1. 清理 `tmp/` 残留文件，续清 `PENDING_DELETE` 分区。
+2. 加载 `meta.json`（损坏时回退 `meta.json.bak`）和 `manifest/partitions.idx`（损坏时回退 `.bak`）。
+3. **抢救模式**：当 `VIREO_OPEN_SALVAGE_MODE` 启用且 `meta.json` / `meta.json.bak` / `manifest/` 全部缺失时，初始化降级内存元数据并直接扫描 `data/<category>/*.vdb` 重建可读取分区视图。
+4. 重放 WAL 中 `tx_id > checkpoint_tx` 的完整已提交事务（按 `seq` 幂等去重），截断损坏尾部。
+5. `vireo_verify_integrity()` 同时覆盖活动/封存 `.vdb` 与归档 `.vza` 分区（解压至临时文件后校验容器头、块 CRC/HMAC 与记录 SHA-256 链尾，并在结束时清理临时文件）。
 
-1. 清理 `tmp/` 残留临时文件。
-2. 扫描 `manifest/`；若主文件损坏则回退 `.bak`，若仍损坏记录告警并跳过损坏清单项。
-3. 对状态为 `PENDING_DELETE` 的分区继续完成文件清理。
-4. 扫描 `wal/wal-*.log`：按 `tx_id` 收集完整且 CRC 合法的已提交事务；遇到不完整或 CRC 错帧则隔离/截断该损坏尾部并计入 `corrupt_records`。
-5. 幂等重放缺失记录至对应分区（基于 `seq` 去重），更新 `manifest` 与 `meta.json`。
-6. 检查每个 `.vdb` 的末尾块与 `.idx` 完整性：`.vdb` 尾部损坏则截断/隔离坏块；`.idx` 损坏则标记降级顺序扫描（并支持 `vireo_rebuild_index` 重建）。
+## 5. 产品扩展模块 (`src/modules/`)
 
-## 5. 分区滚动、过期清理、归档与空间释放
+### VireoGuard（静态加密与密钥轮换）
 
-- 滚动条件（满足其一即滚动）：
-  - 当前记录时间与分区 `min_ts_ms` 跨度 >= `partition_window_sec`；
-  - 分区大小 >= `max_file_bytes`；
-  - 分区记录数 >= `partition_max_records`；
-  - 写入不同 `category` 时独立滚动，互不阻塞。
-- 过期清理保护：
-  - 仅针对 `SEALED` / `ARCHIVED` 分区；
-  - 判断条件结合 `max_ts_ms` 与 `clock_rollback_margin_sec`，防止时钟回拨误删热数据；
-  - 严格执行“先落盘 `PENDING_DELETE` -> 等待 `ref_count == 0` -> 删 `.idx`/归档 -> 删 `.vdb` -> 删 manifest”。
-- 归档：内置 LZ77 无损压缩生成 `.vdb.vza`，保留原分区时间范围、记录数、原始 CRC32、压缩 CRC32。
-- 后台限速：`vireo_run_maintenance()` 严格受 `maint_max_io_bytes`、`maint_max_partitions`、`maint_max_duration_ms` 预算约束。
+- 算法：纯 C11 **ChaCha20 + RFC 2104 HMAC-SHA256**（Encrypt-then-MAC），绑定 AAD（`part_id` + 块偏移/WAL 帧上下文）。
+- 启用 `VIREO_OPEN_ENCRYPTED` 时：
+  - 数据块载荷与 WAL 帧载荷均透明加密认证；
+  - `meta.json` 仅记录 `is_encrypted` 与 `enc_key_id`，绝不落盘原始密钥；
+  - LRU 页缓存在 `zeroize_on_free` 开启下，于淘汰、分区失效与关闭时使用 `volatile` 擦除明文块缓冲；
+  - `vireo_rotate_key(db, &new_key)` 原子重加密所有 `ACTIVE`、`SEALED` 与 `ARCHIVED` 分区（在 `tmp/` 暂存验证后切换），更新 `enc_key_id`，清理旧 WAL 段并擦除旧密钥内存。
 
-## 6. 公开 C API
+### VireoSync（离线增量包）
 
-详见 [include/vireodb.h](../include/vireodb.h)。核心分组：
-- 生命周期：`vireo_config_init`, `vireo_open`, `vireo_close`, `vireo_version`, `vireo_strerror`, `vireo_error_class`, `vireo_last_error`
-- 写入与刷新：`vireo_insert`, `vireo_insert_ex`, `vireo_insert_batch`, `vireo_flush`, `vireo_rotate`
-- 查询与聚合：`vireo_query`, `vireo_free_result`, `vireo_query_recent`, `vireo_cursor_open/next/close`, `vireo_aggregate`, `vireo_free_agg_result`
-- 分区与运维：`vireo_list_partitions`, `vireo_delete_partition`, `vireo_archive_partition`, `vireo_rebuild_index`, `vireo_run_maintenance`, `vireo_verify_integrity`, `vireo_backup`
-- 可观测性：`vireo_get_stats`, `vireo_get_health`
-- 测试钩子：`vireo_test_set_fault`
+- `.vsync` 导出/校验/幂等导入；导出前自动刷盘，记录准确的 `min_seq`/`max_seq` 包头；导入基于 `idempotency_key` 与去重集合防重，导入后自动刷盘。
 
-## 7. 内存预算、缓存策略与限速
+### VireoUpgrade（升级与元数据快照）
 
-- `vireo_mem` 统一包装所有堆分配，硬限制 `max_memory_bytes`（默认 16 MiB），超限返回 `VIREO_ERR_NO_MEMORY`。
-- `vireo_cache` 实现定长字节上限 LRU 块缓存（默认 4 MiB），避免查询重复读盘并统计 `cache_hits` / `cache_misses`。
-- 写入缓冲 `write_buffer_bytes`（默认 512 KiB），查询结果单页硬上限 `max_result_bytes`（默认 1 MiB）。
-- `vireo_cursor` 仅持有当前块缓存与单条记录解码缓冲区，绝不一次性加载全量结果。
+- `vireo_check_upgrade()` 评估格式版本兼容与是否需要迁移；`vireo_backup_metadata()` 生成一致性元数据原子快照。
 
-## 8. 并发、锁与查询快照模型
+### VireoIPC（本机受控 IPC）
 
-- 跨进程：`locks/vireo.lock` 使用 POSIX `fcntl(F_SETLK)` 排他/共享锁（`VIREO_OPEN_READ_ONLY` 为读锁，读写模式为写锁）。支持异常退出后内核自动释放锁；若文件系统返回 `ENOLCK`/`EOPNOTSUPP`，在 `VIREO_OPEN_STRICT_LOCK` 下拒绝打开，否则明确记录 `lock_supported=0` 并降级提示。
-- 进程内：
-  - `meta_rwlock` 保护分区清单快照与引用计数；
-  - `write_mu` + `pthread_mutex_timedlock`（或可移植轮询回退）实现写串行化与 `lock_timeout_ms` 超时返回 `VIREO_ERR_LOCK_TIMEOUT`；
-  - 查询开始时捕获 `snapshot_seq` 与分区 ID 列表并增加 `ref_count`，查询期间已封存分区不可变，活动分区仅读取 `seq <= snapshot_seq` 的已提交数据；
-  - 若游标翻页时目标分区已被删除，返回 `VIREO_ERR_PARTITION_DELETED`。
+- 仅使用本机 `AF_UNIX` 域套接字（权限 `0600`），通过 `SO_PEERCRED` 校验对端 UID，不监听任何 TCP/UDP 端口。
+- 对已接受连接配置 2 秒 `SO_RCVTIMEO`/`SO_SNDTIMEO` 超时防慢连接阻塞；查询最近记录前自动刷盘确保可见性。
 
-## 9. 测试与验证矩阵
+### CLI 工具：`vireoctl`
 
-- `tests/test_unit.c`：CRC32/SHA-256、记录编解码（含边界与未知 TLV）、LRU 缓存、内存上限、LZ77 压缩/解压、路径穿越拦截、原子写。
-- `tests/test_integration.c`：增删查改闭环、分页游标、时间/字段/KV/关键字过滤、排序与聚合、分区滚动、过期清理、归档与透明查询、索引损坏降级与重建、多线程并发读写、多进程锁冲突、在线备份与恢复、SHA-256 哈希链验证。
-- `tests/test_fault_injection.c`：WAL 写失败、数据部分写/尾部截断、数据/WAL 字节篡改、manifest 损坏与 `.bak` 回退、磁盘满降级、删除中途崩溃续清、时钟回拨告警、内存分配失败。
-- `tests/test_bench.c`：真实审计日志结构下的单条/批量写入吞吐与延迟、时间范围查询延迟、索引命中 vs 顺序扫描、恢复耗时与内存占用。
+- 支持 `version`、`info`、`stats`、`health`、`partitions`、`recent`、`verify`、`rebuild-index`、`salvage`、`backup`、`backup-meta`、`maint`、`sync-export`、`sync-verify`、`sync-import`、`rotate-key`。
+- 加密库支持 `--key-file`/`--key-id`（及 `rotate-key` 的 `--new-key-file`/`--new-key-id`），兼容 32 字节原始密钥或 64 位十六进制文本，退出前统一调用 `vireo_guard_zeroize()` 擦除内存。
 
-## 10. 已知限制与后续路线
+## 6. 内存预算、并发锁与快照隔离
 
-- 第一阶段不支持完整 SQL、JOIN、分布式集群、网络监听与高频随机更新/逐行删除。
-- 归档压缩使用内置轻量化 LZ77，压缩比低于 Zstandard，但零外部依赖；后续可提供可选 zstd 插件后端。
-- 静态加密与密钥管理（VireoGuard）预留了扩展位与 `prev_hash`/`record_hash` 审计链，密钥存储待硬件平台适配时接入。
+- `vireo_mem` 统一追踪所有堆分配，硬限制 `max_memory_bytes`（默认 16 MiB），超限返回 `VIREO_ERR_NO_MEMORY`。
+- `vireo_cache` 提供字节上限 LRU 块缓存（默认 4 MiB），命中/未命中通过 `vireo_get_stats()` 暴露。
+- 跨进程：`locks/vireo.lock` 使用 POSIX `fcntl(F_SETLK)` 共享/排他锁；支持 `VIREO_OPEN_STRICT_LOCK` 或降级标记 `lock_supported=0`。
+- 进程内：`meta_rwlock` 保护分区清单、引用计数与全局链尾；`write_mu` 串行化写入并支持 `lock_timeout_ms` 超时。
+- 查询捕获 `snapshot_seq` 与目标分区 `ref_count`，已封存分区不可变，游标翻页时遇到已删除分区返回 `VIREO_ERR_PARTITION_DELETED`。
+
+## 7. 测试与验证矩阵
+
+- `tests/test_unit.c`：CRC32/SHA-256、记录编解码（含边界与未知 TLV）、LRU 缓存、内存硬上限、LZ77 压缩/解压、路径穿越拦截、原子写。
+- `tests/test_integration.c`：写入/查询/分页/游标/聚合、分区滚动、过期清理、归档透明查询、索引损坏降级与重建、并发读写、多进程锁冲突、在线备份恢复、SHA-256 哈希链校验。
+- `tests/test_fault_injection.c`：WAL 写/同步失败、数据部分写与尾部截断、字节篡改、manifest 损坏与 `.bak` 回退、磁盘满降级、删除中途崩溃续清、时钟回拨告警、内存分配失败。
+- `tests/test_stage5.c`：版本与错误分类、VireoGuard AEAD、加密库端到端、密钥轮换（含 `.vza` 篡改检出）、缺失 `meta.json`+`manifest/` 的抢救模式与 4 线程并发归档查询、VireoSync 导出/校验/导入（断言 `max_seq`）、升级检查、VireoIPC `AF_UNIX` 会话。
+- `tests/test_bench.c`：单条 `SYNC_FULL`/`SYNC_BATCH` 延迟（avg/p99）、明文/加密批量吞吐、冷/热缓存与游标分页、索引 vs 顺序扫描、归档压缩率、重开恢复耗时及 1.5s 并发压测。
+
+实测数据见 [docs/benchmark_report.md](benchmark_report.md)。
+
+## 8. 已知边界
+
+- 不提供完整 SQL、JOIN、分布式集群、TCP/UDP 监听、全文检索或高频随机行删除/`VACUUM`。
+- 内置 LZ77 压缩比低于 Zstandard，但保持零外部依赖。
+- 当前验证环境仅安装 `x86_64` `gcc`；ARM/MIPS 交叉编译、`cmake` 与 `pkg-config` 运行时校验需在目标工具链环境补充执行。

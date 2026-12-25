@@ -787,6 +787,7 @@ int vireo_internal_open(const char *path, const vireo_config_t *config, vireo_db
                 goto fail;
             }
             db->encrypted = 1;
+            db->cache.zeroize_on_free = 1;
         } else if (cfg.open_flags & VIREO_OPEN_ENCRYPTED) {
             err = VIREO_ERR_BAD_STATE;
             goto fail;
@@ -801,6 +802,7 @@ int vireo_internal_open(const char *path, const vireo_config_t *config, vireo_db
             db->meta.is_encrypted = 1;
             db->meta.enc_key_id = cfg.encryption_key.key_id;
             db->encrypted = 1;
+            db->cache.zeroize_on_free = 1;
         }
         vireo_log_emit(&db->logger, VIREO_LOG_WARN,
                        "meta.json missing in salvage mode; scanning data partitions");
@@ -815,6 +817,7 @@ int vireo_internal_open(const char *path, const vireo_config_t *config, vireo_db
             db->meta.is_encrypted = 1;
             db->meta.enc_key_id = cfg.encryption_key.key_id;
             db->encrypted = 1;
+            db->cache.zeroize_on_free = 1;
         }
         err = vireo_meta_save(path, &db->meta, cfg.file_mode, 0);
         if (err != VIREO_OK) goto fail;

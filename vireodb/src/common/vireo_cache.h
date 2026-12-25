@@ -24,6 +24,7 @@ typedef struct vireo_cache {
     uint64_t misses;
     vireo_cache_entry_t *head; /* MRU */
     vireo_cache_entry_t *tail; /* LRU */
+    int zeroize_on_free;       /* wipe cached bytes before freeing (e.g. encrypted DB) */
 } vireo_cache_t;
 
 int vireo_cache_init(vireo_cache_t *c, vireo_mem_tracker_t *mem, size_t max_bytes);

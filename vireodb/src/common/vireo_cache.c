@@ -2,6 +2,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+static void cache_wipe_free(vireo_cache_t *c, uint8_t *data, size_t len) {
+    if (data && len > 0 && c->zeroize_on_free) {
+        volatile uint8_t *p = (volatile uint8_t *)data;
+        for (size_t i = 0; i < len; i++) p[i] = 0;
+    }
+    vireo_mem_free(c->mem, data, len);
+}
+
 static void unlink_entry(vireo_cache_t *c, vireo_cache_entry_t *e) {
     if (e->prev) e->prev->next = e->next;
     else c->head = e->next;
@@ -33,7 +41,7 @@ void vireo_cache_destroy(vireo_cache_t *c) {
     vireo_cache_entry_t *e = c->head;
     while (e) {
         vireo_cache_entry_t *next = e->next;
-        vireo_mem_free(c->mem, e->data, e->len);
+        cache_wipe_free(c, e->data, e->len);
         vireo_mem_free(c->mem, e, sizeof(*e));
         e = next;
     }
@@ -90,7 +98,7 @@ void vireo_cache_put(vireo_cache_t *c, uint64_t part_id, uint64_t offset, const 
         vireo_cache_entry_t *victim = c->tail;
         unlink_entry(c, victim);
         c->used_bytes -= victim->len;
-        vireo_mem_free(c->mem, victim->data, victim->len);
+        cache_wipe_free(c, victim->data, victim->len);
         vireo_mem_free(c->mem, victim, sizeof(*victim));
     }
 
@@ -123,7 +131,7 @@ void vireo_cache_invalidate_partition(vireo_cache_t *c, uint64_t part_id) {
         if (e->part_id == part_id) {
             unlink_entry(c, e);
             c->used_bytes -= e->len;
-            vireo_mem_free(c->mem, e->data, e->len);
+            cache_wipe_free(c, e->data, e->len);
             vireo_mem_free(c->mem, e, sizeof(*e));
         }
         e = next;
