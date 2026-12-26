@@ -18,7 +18,9 @@ int vireo_lz_compress(const uint8_t *src, size_t src_len, uint8_t **out_dst, siz
     *out_len = 0;
 
     /* Worst-case expansion: 1 control byte per 8 literals */
-    size_t max_out = src_len + (src_len / 8u) + 16u;
+    size_t overhead = (src_len / 8u) + 16u;
+    if (src_len > SIZE_MAX - overhead) return VIREO_ERR_TOO_LARGE;
+    size_t max_out = src_len + overhead;
     uint8_t *dst = (uint8_t *)malloc(max_out);
     if (!dst) return VIREO_ERR_NO_MEMORY;
 
@@ -33,7 +35,7 @@ int vireo_lz_compress(const uint8_t *src, size_t src_len, uint8_t **out_dst, siz
         for (int bit = 0; bit < 8 && ip < src_len; bit++) {
             size_t best_len = 0;
             size_t best_off = 0;
-            if (ip + 3 <= src_len) {
+            if (ip + 3 <= src_len && ip <= (size_t)INT32_MAX) {
                 uint32_t h = (((uint32_t)src[ip] << 8) ^ ((uint32_t)src[ip + 1] << 4) ^ src[ip + 2]) & 4095u;
                 int32_t cand = htab[h];
                 htab[h] = (int32_t)ip;

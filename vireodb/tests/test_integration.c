@@ -143,16 +143,46 @@ static void test_crud_query_agg_cursor_recent(void) {
     assert(ares.buckets[0].count == 15 && ares.buckets[1].count == 15);
     vireo_free_agg_result(&ares);
 
+    /* Huge time bucket must not wrap signed or trigger UB */
+    memset(&aq, 0, sizeof(aq));
+    aq.filter.category = "audit";
+    aq.group_by = VIREO_GROUP_TIME;
+    aq.bucket_ms = UINT64_MAX;
+    assert(vireo_aggregate(db, &aq, &ares) == VIREO_OK);
+    assert(ares.total_count == 30 && ares.count == 1);
+    vireo_free_agg_result(&ares);
+
+    /* UINT64 KV > INT64_MAX must not wrap negative in int64 range filters */
+    vireo_kv_t ukv;
+    memset(&ukv, 0, sizeof(ukv));
+    ukv.key = "bigu";
+    ukv.key_len = 4;
+    ukv.type = VIREO_VAL_UINT64;
+    ukv.u64 = UINT64_MAX;
+    vireo_record_t urec;
+    make_rec(&urec, "metrics", base_ts + 50000LL, VIREO_LOG_INFO, 1999, "fw-99", "uint64 max test", &ukv);
+    assert(vireo_insert(db, &urec) == VIREO_OK);
+    assert(vireo_flush(db, 1) == VIREO_OK);
+
+    memset(&q, 0, sizeof(q));
+    q.category = "metrics";
+    q.kv_key = "bigu";
+    q.kv_has_max_i64 = 1;
+    q.kv_max_i64 = -1;
+    assert(vireo_query(db, &q, &res) == VIREO_OK);
+    assert(res.count == 0);
+    vireo_free_result(&res);
+
     /* Hash chain integrity check */
     uint64_t checked = 0, bad = 0;
     assert(vireo_verify_integrity(db, 0, &checked, &bad) == VIREO_OK);
-    assert(checked == 40 && bad == 0);
+    assert(checked == 41 && bad == 0);
 
     /* Reopen persistence check */
     assert(vireo_close(db) == VIREO_OK);
     assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
     assert(vireo_query_recent(db, NULL, 100, &res) == VIREO_OK);
-    assert(res.count == 40);
+    assert(res.count == 41);
     vireo_free_result(&res);
     assert(vireo_close(db) == VIREO_OK);
 

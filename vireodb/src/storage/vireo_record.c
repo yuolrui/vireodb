@@ -197,6 +197,10 @@ int vireo_record_encode(const vireo_record_t *rec,
         if (err != VIREO_OK) goto fail;
 
         /* Update payload_len including prev_hash + record_hash(32) before hashing */
+        if (b.len - VIREO_REC_HEADER_SIZE > (size_t)UINT32_MAX - 32u) {
+            err = VIREO_ERR_TOO_LARGE;
+            goto fail;
+        }
         uint32_t payload_len = (uint32_t)((b.len - VIREO_REC_HEADER_SIZE) + 32u);
         vireo_put_u32(b.data + 8, payload_len);
 
@@ -206,6 +210,10 @@ int vireo_record_encode(const vireo_record_t *rec,
         if (err != VIREO_OK) goto fail;
         if (out_hash) memcpy(out_hash, rh, 32);
     } else {
+        if (b.len - VIREO_REC_HEADER_SIZE > (size_t)UINT32_MAX) {
+            err = VIREO_ERR_TOO_LARGE;
+            goto fail;
+        }
         uint32_t payload_len = (uint32_t)(b.len - VIREO_REC_HEADER_SIZE);
         vireo_put_u32(b.data + 8, payload_len);
     }
@@ -262,7 +270,7 @@ typedef struct arena {
 
 static char *arena_copy_str(arena_t *a, const uint8_t *src, size_t n) {
     if (n == 0) return NULL;
-    if (a->len + n + 1 > a->cap) return NULL;
+    if (a->len >= a->cap || n >= a->cap - a->len) return NULL;
     char *dst = (char *)(a->base + a->len);
     memcpy(dst, src, n);
     dst[n] = '\0';
@@ -272,7 +280,7 @@ static char *arena_copy_str(arena_t *a, const uint8_t *src, size_t n) {
 
 static uint8_t *arena_copy_bytes(arena_t *a, const uint8_t *src, size_t n) {
     if (n == 0) return NULL;
-    if (a->len + n > a->cap) return NULL;
+    if (a->len > a->cap || n > a->cap - a->len) return NULL;
     uint8_t *dst = a->base + a->len;
     memcpy(dst, src, n);
     a->len += n;

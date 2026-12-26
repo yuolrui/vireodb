@@ -117,9 +117,14 @@ static int match_record(const vireo_query_t *q, const vireo_record_t *r, uint64_
                 }
             } else if (q->kv_has_min_i64 || q->kv_has_max_i64) {
                 int64_t val = 0;
-                if (kv->type == VIREO_VAL_INT64) val = kv->i64;
-                else if (kv->type == VIREO_VAL_UINT64) val = (int64_t)kv->u64;
-                else continue;
+                if (kv->type == VIREO_VAL_INT64) {
+                    val = kv->i64;
+                } else if (kv->type == VIREO_VAL_UINT64) {
+                    if (kv->u64 > (uint64_t)INT64_MAX) continue;
+                    val = (int64_t)kv->u64;
+                } else {
+                    continue;
+                }
                 if (q->kv_has_min_i64 && val < q->kv_min_i64) continue;
                 if (q->kv_has_max_i64 && val > q->kv_max_i64) continue;
                 found = 1;
@@ -638,7 +643,8 @@ int vireo_internal_query(vireo_db *db, const vireo_query_t *query, vireo_result_
         if (!has_row) break;
 
         size_t est = estimate_record_bytes(&rec);
-        if (result->count > 0 && max_bytes > 0 && used_bytes + est > max_bytes) {
+        if (result->count > 0 && max_bytes > 0 &&
+            (used_bytes > max_bytes || est > max_bytes - used_bytes)) {
             result->has_more = 1;
             vireo_record_free_decoded(&rec);
             break;
@@ -700,6 +706,7 @@ int vireo_internal_aggregate(vireo_db *db, const vireo_agg_query_t *agg, vireo_a
 
     size_t cap = 0;
     uint64_t bucket_ms = agg->bucket_ms > 0 ? agg->bucket_ms : 60000u;
+    if (bucket_ms > (uint64_t)INT64_MAX) bucket_ms = (uint64_t)INT64_MAX;
 
     for (;;) {
         vireo_record_t r;
