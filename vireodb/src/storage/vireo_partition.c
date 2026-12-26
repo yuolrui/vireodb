@@ -97,11 +97,11 @@ int vireo_part_verify_header(int fd, uint64_t *out_part_id, uint32_t *out_versio
     if (err != VIREO_OK) return err;
     if (got != sizeof(hdr)) return VIREO_ERR_CORRUPT;
     if (vireo_get_u32(hdr + 0) != VIREO_VDB_MAGIC) return VIREO_ERR_CORRUPT;
-    uint32_t ver = vireo_get_u32(hdr + 4);
-    if (ver == 0 || ver > VIREO_FORMAT_VERSION) return VIREO_ERR_VERSION_MISMATCH;
     uint32_t ecrc = vireo_get_u32(hdr + 60);
     uint32_t acrc = vireo_crc32(hdr, 60);
     if (ecrc != acrc) return VIREO_ERR_CHECKSUM;
+    uint32_t ver = vireo_get_u32(hdr + 4);
+    if (ver == 0 || ver > VIREO_FORMAT_VERSION) return VIREO_ERR_VERSION_MISMATCH;
     if (out_part_id) *out_part_id = vireo_get_u64(hdr + 8);
     if (out_version) *out_version = ver;
     return VIREO_OK;

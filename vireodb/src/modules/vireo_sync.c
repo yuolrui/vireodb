@@ -161,12 +161,12 @@ static int parse_sync_header(const uint8_t hdr[VIREO_SYNC_HDR_SIZE],
                              int *out_is_signed,
                              uint32_t *out_sign_key_id) {
     if (vireo_get_u32(hdr + 0) != VIREO_SYNC_MAGIC) return VIREO_ERR_CORRUPT;
+    uint32_t expect_crc = vireo_get_u32(hdr + 48);
+    if (vireo_crc32(hdr, 48u) != expect_crc) return VIREO_ERR_CHECKSUM;
     uint32_t ver = vireo_get_u32(hdr + 4);
     if (ver != VIREO_SYNC_VERSION_V1 && ver != VIREO_SYNC_VERSION_V2) {
         return VIREO_ERR_VERSION_MISMATCH;
     }
-    uint32_t expect_crc = vireo_get_u32(hdr + 48);
-    if (vireo_crc32(hdr, 48u) != expect_crc) return VIREO_ERR_CHECKSUM;
     uint32_t flags = vireo_get_u32(hdr + 52);
     uint32_t key_id = vireo_get_u32(hdr + 56);
     int is_signed = 0;
@@ -193,6 +193,7 @@ static int load_existing_dedup_keys(vireo_db *db, vireo_u64_set_t *keys) {
     memset(&q, 0, sizeof(q));
     q.order = VIREO_SORT_ASC;
     q.limit = 0;
+    q.include_archived = 1;
 
     vireo_cursor *cur = NULL;
     int err = vireo_cursor_open(db, &q, &cur);
@@ -246,6 +247,7 @@ static int sync_export_internal(vireo_db *db,
     q.category = category;
     q.order = VIREO_SORT_ASC;
     q.limit = 0;
+    q.include_archived = 1;
 
     vireo_cursor *cur = NULL;
     err = vireo_cursor_open(db, &q, &cur);
@@ -390,6 +392,10 @@ static int sync_export_internal(vireo_db *db,
         stats->is_signed = sign_key ? 1 : 0;
         stats->sign_key_id = sign_key ? sign_key->key_id : 0u;
     }
+    vireo_log_emit(&db->logger, VIREO_LOG_INFO,
+                   "sync export completed: records=%llu max_seq=%llu signed=%d bundle=%s",
+                   (unsigned long long)exported, (unsigned long long)max_seq,
+                   sign_key ? 1 : 0, bundle_path);
     return VIREO_OK;
 }
 
@@ -585,6 +591,9 @@ static int sync_import_internal(vireo_db *db,
     if (!db || !bundle_path || !vireo_os_path_is_safe(bundle_path)) {
         return VIREO_ERR_INVALID_ARG;
     }
+    if (db->read_only || db->read_only_degraded) {
+        return db->degraded_disk_full ? VIREO_ERR_DISK_FULL : VIREO_ERR_READ_ONLY;
+    }
     if (stats) memset(stats, 0, sizeof(*stats));
 
     uint64_t fsize = 0;
@@ -689,6 +698,10 @@ static int sync_import_internal(vireo_db *db,
         stats->is_signed = is_signed;
         stats->sign_key_id = sign_key_id;
     }
+    vireo_log_emit(&db->logger, VIREO_LOG_INFO,
+                   "sync import completed: imported=%llu skipped=%llu failed=%llu signed=%d bundle=%s",
+                   (unsigned long long)imported, (unsigned long long)skipped,
+                   (unsigned long long)failed, is_signed, bundle_path);
     if (err != VIREO_OK) return err;
     return failed > 0 ? VIREO_ERR_PARTIAL_FAILURE : VIREO_OK;
 }

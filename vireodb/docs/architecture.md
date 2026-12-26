@@ -112,6 +112,7 @@ CREATING -> ACTIVE -> SEALING -> SEALED -> ARCHIVING -> ARCHIVED
 
 - **WAL 帧**：Header **36B** (`VIREO_WAL_HDR_SIZE`: Magic `VWAL`, version, type=`DATA`/`COMMIT`/`CHECKPOINT`, frame_len, tx_id, part_id, seq) + payload（明文或 VireoGuard 信封） + Trailer **4B** CRC32。
 - **归档容器 (`.vdb.vza`)**：Header **64B** (`VIREO_ARCH_HDR_LEN`: Magic `VRZA`, version, 原始/压缩长度、原始元数据与 CRC32 校验字段) + 内置 LZ77 压缩流。
+- **统一校验顺序**：所有持久化格式（记录、`.vdb` 分区头、`.idx` 索引、manifest 索引、`.vdb.vza` 归档与 `.vsync` 同步包）均先校验 CRC32，再检查格式版本或信任头部计数值；单分区元数据遇 `VIREO_ERR_VERSION_MISMATCH` 直接返回错误，不再回退至 `.bak`；manifest 回退扫描仅接受精确的 `p<id>.json`，忽略 `*.json.tmp` 临时文件。
 
 ## 4. 事务提交、崩溃恢复与抢救模式
 
@@ -147,7 +148,7 @@ CREATING -> ACTIVE -> SEALING -> SEALED -> ARCHIVING -> ARCHIVED
 ### VireoSync（离线增量包）
 
 - `.vsync` v1（SHA-256 校验）与 v2（`--sign-key-file`/`--sign-key-id` 流式 **HMAC-SHA256** 防篡改签名，恒定时间比对并禁止静默降级）。
-- 导出前自动刷盘，记录准确的 `min_seq`/`max_seq` 与签名元信息；导入基于 `idempotency_key` 与去重集合防重，导入后自动刷盘。
+- 导出与去重查询均包含已归档分区 (`include_archived=1`)，避免归档后重复导入产生静默重复记录；导出前自动刷盘并记录准确的 `min_seq`/`max_seq` 与签名元信息；导入在只读/磁盘满句柄上直接快速失败，按 `idempotency_key` 与去重集合防重，导出与导入均输出 `INFO` 审计日志，导入后自动刷盘。
 
 ### VireoUpgrade（升级、迁移与元数据快照）
 
@@ -174,10 +175,10 @@ CREATING -> ACTIVE -> SEALING -> SEALED -> ARCHIVING -> ARCHIVED
 
 ## 7. 测试与验证矩阵
 
-- `tests/test_unit.c`：CRC32/SHA-256、记录编解码（含边界与未知 TLV）、LRU 缓存、内存硬上限、LZ77 压缩/解压、路径穿越拦截、原子写。
+- `tests/test_unit.c`：CRC32/SHA-256、记录编解码（含边界、CRC 优先于版本校验与未知 TLV）、LRU 缓存（含防溢出）、内存硬上限、LZ77 压缩/解压、路径穿越拦截、索引校验顺序与 `.bak` 原子写。
 - `tests/test_integration.c`：写入/查询/分页/游标/聚合、分区滚动、过期清理、归档透明查询、索引损坏降级与重建、并发读写、多进程锁冲突、在线备份恢复、SHA-256 哈希链校验。
-- `tests/test_fault_injection.c`：WAL 写/同步失败、数据部分写与尾部截断、字节篡改、manifest 损坏与 `.bak` 回退、磁盘满降级、删除中途崩溃续清、时钟回拨告警、内存分配失败。
-- `tests/test_stage5.c`：版本与错误分类、VireoGuard AEAD、加密库端到端、密钥轮换（含 `.vza` 篡改检出）、缺失 `meta.json`+`manifest/` 的抢救模式与 4 线程并发归档查询、VireoSync 导出/校验/导入（断言 `max_seq`）、升级检查、VireoIPC `AF_UNIX` 会话。
+- `tests/test_fault_injection.c`：WAL 写/同步失败、数据部分写与尾部截断、字节篡改、manifest 损坏与 `.bak` 回退、磁盘满降级、删除中途崩溃续清、时钟回拨告警、内存分配失败、批次哈希链回滚、WAL 重放链尾连续性、并发校验归档与在线维护。
+- `tests/test_stage5.c`：版本与错误分类、VireoGuard AEAD、加密库端到端、密钥轮换（含 `.vza` 篡改检出）、缺失 `meta.json`+`manifest/` 的抢救模式与 4 线程并发归档查询、VireoSync 导出/校验/导入（含签名 v2 与已归档去重/只读快速失败）、升级检查与安全迁移、VireoIPC `AF_UNIX` 会话、硬边界回归（归档 CRC 顺序、WAL `.tmp` 忽略、嵌套 `backup_metadata` 拒绝、IPC 边界及 manifest `.tmp`/版本不匹配）。
 - `tests/test_bench.c`：单条 `SYNC_FULL`/`SYNC_BATCH` 延迟（avg/p99）、明文/加密批量吞吐、冷/热缓存与游标分页、索引 vs 顺序扫描、归档压缩率、重开恢复耗时及 1.5s 并发压测。
 
 实测数据见 [docs/benchmark_report.md](benchmark_report.md)。

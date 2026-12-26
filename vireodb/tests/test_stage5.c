@@ -850,7 +850,97 @@ static void test_hardening_guards(void) {
     assert(pthread_join(th, NULL) == 0);
     pthread_cond_destroy(&ctx.cv);
     pthread_mutex_destroy(&ctx.mu);
-    printf("[PASS] Hardening guards (archive CRC order, WAL .tmp ignore, nested meta backup, IPC bounds)\n");
+
+    /* 5. Sync dedup across archived partitions + read-only import fast-fail */
+    const char *s_src = "/tmp/vireo_s5_archsync_src";
+    const char *s_dst = "/tmp/vireo_s5_archsync_dst";
+    const char *s_bnd = "/tmp/vireo_s5_archsync.vsync";
+    rm_tree(s_src);
+    rm_tree(s_dst);
+    unlink(s_bnd);
+    vireo_config_t scfg;
+    vireo_config_init(&scfg);
+    scfg.sync_mode = VIREO_SYNC_FULL;
+    vireo_db *sdb = NULL, *ddb = NULL;
+    assert(vireo_open(s_src, &scfg, &sdb) == VIREO_OK);
+    for (int i = 0; i < 3; i++) {
+        vireo_record_t r;
+        memset(&r, 0, sizeof(r));
+        r.category = "audit";
+        r.ts_ms = 1761000000000LL + i * 1000;
+        r.level = VIREO_LOG_INFO;
+        r.event_type = 888;
+        r.device_id = "sync-arch";
+        r.idempotency_key = 9001u + (uint64_t)i;
+        r.message = "archived dedup test";
+        assert(vireo_insert(sdb, &r) == VIREO_OK);
+    }
+    assert(vireo_rotate(sdb, "audit") == VIREO_OK);
+    vireo_partition_info_t pi[4];
+    size_t picnt = 0;
+    assert(vireo_list_partitions(sdb, pi, 4, &picnt) == VIREO_OK && picnt == 1);
+    assert(vireo_archive_partition(sdb, pi[0].id) == VIREO_OK);
+    vireo_sync_stats_t sst;
+    assert(vireo_sync_export(sdb, "audit", 0, s_bnd, &sst) == VIREO_OK);
+    assert(sst.exported == 3u);
+    assert(vireo_close(sdb) == VIREO_OK);
+
+    assert(vireo_open(s_dst, &scfg, &ddb) == VIREO_OK);
+    assert(vireo_sync_import(ddb, s_bnd, &sst) == VIREO_OK);
+    assert(sst.imported == 3u && sst.skipped_dup == 0u);
+    assert(vireo_rotate(ddb, "audit") == VIREO_OK);
+    assert(vireo_list_partitions(ddb, pi, 4, &picnt) == VIREO_OK && picnt == 1);
+    assert(vireo_archive_partition(ddb, pi[0].id) == VIREO_OK);
+    assert(vireo_sync_import(ddb, s_bnd, &sst) == VIREO_OK);
+    assert(sst.imported == 0u && sst.skipped_dup == 3u);
+    assert(vireo_close(ddb) == VIREO_OK);
+
+    vireo_config_t rocfg;
+    vireo_config_init(&rocfg);
+    rocfg.open_flags = VIREO_OPEN_READ_ONLY;
+    assert(vireo_open(s_dst, &rocfg, &ddb) == VIREO_OK);
+    assert(vireo_sync_import(ddb, s_bnd, &sst) == VIREO_ERR_READ_ONLY);
+    assert(vireo_close(ddb) == VIREO_OK);
+    rm_tree(s_src);
+    rm_tree(s_dst);
+    unlink(s_bnd);
+
+    /* 6. Manifest fallback ignores pXXXXXX.json.tmp and refuses .bak fallback on future version */
+    const char *mdir = "/tmp/vireo_s5_mf_guard";
+    rm_tree(mdir);
+    assert(vireo_os_mkdir_p("/tmp/vireo_s5_mf_guard/manifest/partitions", 0700u) == VIREO_OK);
+    fp = fopen("/tmp/vireo_s5_mf_guard/manifest/partitions/p000099.json.tmp", "wb");
+    assert(fp != NULL);
+    fputs("{}", fp);
+    fclose(fp);
+    vireo_part_meta_t pm;
+    memset(&pm, 0, sizeof(pm));
+    pm.id = 1u;
+    snprintf(pm.category, sizeof(pm.category), "audit");
+    pm.format_version = VIREO_FORMAT_VERSION;
+    pm.state = VIREO_PART_SEALED;
+    assert(vireo_part_meta_save(mdir, &pm, 0600u, 0) == VIREO_OK);
+    uint64_t *mids = NULL;
+    size_t mcnt = 0;
+    int ub = 0;
+    assert(vireo_manifest_idx_load(mdir, &mids, &mcnt, &ub) == VIREO_OK);
+    assert(mcnt == 1u && mids[0] == 1u);
+    free(mids);
+
+    /* Save a valid backup first, then overwrite p000001.json with valid-CRC future version 99 */
+    assert(vireo_part_meta_save(mdir, &pm, 0600u, 0) == VIREO_OK);
+    char body[256];
+    int bl = snprintf(body, sizeof(body),
+                      "{\n  \"id\": 1,\n  \"category\": \"audit\",\n  \"format_version\": 99");
+    uint32_t mcrc = vireo_crc32(body, (size_t)bl);
+    char full[320];
+    int fl = snprintf(full, sizeof(full), "%s,\n  \"crc32\": %u\n}\n", body, mcrc);
+    assert(vireo_os_atomic_write("/tmp/vireo_s5_mf_guard/manifest/partitions/p000001.json",
+                                 NULL, full, (size_t)fl, 0600u, 0, 0) == VIREO_OK);
+    assert(vireo_part_meta_load(mdir, 1u, &pm, &ub) == VIREO_ERR_VERSION_MISMATCH);
+    rm_tree(mdir);
+
+    printf("[PASS] Hardening guards (archive CRC order, WAL .tmp ignore, nested meta backup, IPC bounds, sync/manifest)\n");
 }
 
 int main(void) {

@@ -363,7 +363,7 @@ int vireo_part_meta_load(const char *root_dir,
     if (err == VIREO_OK) {
         err = parse_part_buf((const char *)buf, len, pm);
         free(buf);
-        if (err == VIREO_OK) return VIREO_OK;
+        if (err == VIREO_OK || err == VIREO_ERR_VERSION_MISMATCH) return err;
     }
 
     char bak[VIREO_MAX_PATH_LEN];
@@ -438,14 +438,13 @@ int vireo_manifest_idx_save(const char *root_dir,
 static int parse_manifest_idx(const uint8_t *buf, size_t len, uint64_t **out_ids, size_t *out_count) {
     if (len < 16u) return VIREO_ERR_CORRUPT;
     if (vireo_get_u32(buf + 0) != 0x44495056u) return VIREO_ERR_CORRUPT;
-    uint32_t count = vireo_get_u32(buf + 8);
-    if ((size_t)count != (len - 16u) / 8u || (len - 16u) % 8u != 0) return VIREO_ERR_CORRUPT;
-    size_t expect_len = len;
-    uint32_t ecrc = vireo_get_u32(buf + expect_len - 4u);
-    uint32_t acrc = vireo_crc32(buf, expect_len - 4u);
+    uint32_t ecrc = vireo_get_u32(buf + len - 4u);
+    uint32_t acrc = vireo_crc32(buf, len - 4u);
     if (ecrc != acrc) return VIREO_ERR_CHECKSUM;
     uint32_t ver = vireo_get_u32(buf + 4);
     if (ver == 0 || ver > VIREO_FORMAT_VERSION) return VIREO_ERR_VERSION_MISMATCH;
+    uint32_t count = vireo_get_u32(buf + 8);
+    if ((size_t)count != (len - 16u) / 8u || (len - 16u) % 8u != 0) return VIREO_ERR_CORRUPT;
 
     uint64_t *ids = NULL;
     if (count > 0) {
@@ -507,8 +506,9 @@ int vireo_manifest_idx_load(const char *root_dir,
             struct dirent *ent;
             while ((ent = readdir(d)) != NULL) {
                 unsigned long long id = 0;
-                if (sscanf(ent->d_name, "p%llu.json", &id) == 1 && id > 0 &&
-                    strstr(ent->d_name, ".bak") == NULL) {
+                char tail = 0;
+                if (ent->d_name[0] == 'p' &&
+                    sscanf(ent->d_name, "p%llu.json%c", &id, &tail) == 1 && id > 0) {
                     if (cnt == cap) {
                         size_t ncap = cap == 0 ? 16 : cap * 2;
                         uint64_t *np = (uint64_t *)realloc(ids, ncap * sizeof(uint64_t));

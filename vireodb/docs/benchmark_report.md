@@ -56,9 +56,9 @@
 
 | 测试套件 | 普通构建 (`-O2`) | ASan + UBSan (`-O1 -g`) | 覆盖范围 |
 | --- | :---: | :---: | --- |
-| `test_unit` | PASS | PASS | CRC32/SHA-256、记录编解码与边界、内存硬上限与 LRU 缓存、LZ77 往返、路径安全与布隆过滤 |
+| `test_unit` | PASS | PASS | CRC32/SHA-256、记录编解码（含 CRC 优先于版本校验）、内存硬上限与防溢出 LRU 缓存、LZ77 往返、路径安全与布隆过滤、索引加载校验与原子 `.bak` |
 | `test_integration` | PASS | PASS | 增删查改/聚合/游标/最近查询、分区滚动/归档/索引重建/删除、多线程并发与多进程 `fcntl` 锁 |
-| `test_fault_injection` | PASS | PASS | 损坏块尾部隔离与 WAL 重放、`meta.json`/manifest `.bak` 回退、损坏索引降级、磁盘满/删除中断/时钟回拨/OOM |
-| `test_stage5` | PASS | PASS | 版本与错误码、VireoGuard AEAD、透明加密库、原子密钥轮换与 `.vza` 篡改检出、并发归档读与无 manifest 抢救模式、VireoSync（含 `max_seq` 断言）、升级检查与元数据快照、VireoIPC `AF_UNIX` + `SO_PEERCRED` |
+| `test_fault_injection` | PASS | PASS | 损坏块尾部隔离与 WAL 重放、`meta.json`/manifest `.bak` 回退、损坏索引降级、磁盘满/删除中断/时钟回拨/OOM、批次哈希链回滚、WAL 重放链尾连续性、并发归档校验与维护 |
+| `test_stage5` | PASS | PASS | 版本与错误码、VireoGuard AEAD、透明加密库、原子密钥轮换与 `.vza` 篡改检出、并发归档读与无 manifest 抢救模式、VireoSync（含签名 v2、已归档去重与只读快速失败）、升级检查与元数据快照、VireoIPC `AF_UNIX` + `SO_PEERCRED`、硬边界回归（归档 CRC 顺序、WAL `.tmp` 忽略、嵌套备份拒绝、IPC 边界与 manifest `.tmp`/版本校验） |
 
 全部构建与测试在 `-std=c11 -Wall -Wextra -Werror -Wpedantic` 下零警告通过。
