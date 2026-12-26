@@ -26,6 +26,9 @@ static void rm_tree(const char *path) {
 static void test_version_and_errors(void) {
     assert(strcmp(vireo_version(), "0.3.0") == 0);
     assert(strstr(vireo_strerror(VIREO_ERR_AUTH_FAILED), "auth") != NULL);
+    assert(vireo_error_class(VIREO_ERR_LIMIT_REACHED) == VIREO_ERR_CLASS_CALLER);
+    assert(vireo_error_class(VIREO_ERR_LOCK_TIMEOUT) == VIREO_ERR_CLASS_RETRYABLE);
+    assert(vireo_error_class(VIREO_ERR_CORRUPT) == VIREO_ERR_CLASS_FATAL);
 
     /* Ensure VIREO_OPEN_ENCRYPTED without a key fails explicitly. */
     vireo_config_t cfg;

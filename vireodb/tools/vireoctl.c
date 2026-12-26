@@ -3,6 +3,7 @@
 #include "vireodb.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,8 +58,15 @@ static int load_key_file(const char *path, uint32_t key_id, vireo_key_t *out_key
     }
     uint8_t buf[128];
     size_t n = fread(buf, 1, sizeof(buf), fp);
-    int extra = fgetc(fp);
+    int read_err = ferror(fp);
+    int extra = read_err ? EOF : fgetc(fp);
+    if (!read_err && ferror(fp)) read_err = 1;
     fclose(fp);
+    if (read_err) {
+        vireo_guard_zeroize(buf, sizeof(buf));
+        fprintf(stderr, "error: failed to read key file %s\n", path);
+        return VIREO_ERR_IO;
+    }
     if (extra != EOF) {
         vireo_guard_zeroize(buf, sizeof(buf));
         fprintf(stderr, "error: key file %s is unexpectedly large\n", path);
@@ -249,13 +257,23 @@ static void print_record_jsonl(const vireo_record_t *r, int redact) {
     puts("}");
 }
 
-static int parse_u32_strict(const char *s, uint32_t *out) {
-    if (!s || s[0] == '\0' || s[0] == '-' || isspace((unsigned char)s[0])) {
+static int parse_u64_strict(const char *s, uint64_t *out) {
+    if (!s || s[0] == '\0' || !isdigit((unsigned char)s[0])) {
         return VIREO_ERR_INVALID_ARG;
     }
+    errno = 0;
     char *end = NULL;
-    unsigned long v = strtoul(s, &end, 10);
-    if (!end || *end != '\0' || v > 0xFFFFFFFFul) {
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0') {
+        return VIREO_ERR_INVALID_ARG;
+    }
+    *out = (uint64_t)v;
+    return VIREO_OK;
+}
+
+static int parse_u32_strict(const char *s, uint32_t *out) {
+    uint64_t v = 0;
+    if (parse_u64_strict(s, &v) != VIREO_OK || v > 0xFFFFFFFFull) {
         return VIREO_ERR_INVALID_ARG;
     }
     *out = (uint32_t)v;
@@ -442,7 +460,11 @@ int main(int argc, char **argv) {
         vireo_close(db);
         if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); goto out; }
         size_t shown = cnt < 256 ? cnt : 256;
-        printf("total=%zu\n", cnt);
+        if (cnt > shown) {
+            printf("total=%zu (showing %zu)\n", cnt, shown);
+        } else {
+            printf("total=%zu\n", cnt);
+        }
         for (size_t i = 0; i < shown; i++) {
             const vireo_partition_info_t *p = &parts[i];
             printf("id=%llu cat=%s state=%s records=%llu seq=[%llu,%llu] "
@@ -463,10 +485,20 @@ int main(int argc, char **argv) {
         const char *cat = NULL;
         uint32_t limit = 20u;
         if (salvage) {
-            if (npos >= 3) limit = (uint32_t)strtoul(pos[2], NULL, 10);
+            if (npos >= 3) {
+                if (parse_u32_strict(pos[2], &limit) != VIREO_OK || limit == 0) {
+                    fprintf(stderr, "error: invalid limit value '%s'\n", pos[2]);
+                    goto out;
+                }
+            }
         } else {
             if (npos >= 3 && strcmp(pos[2], "all") != 0) cat = pos[2];
-            if (npos >= 4) limit = (uint32_t)strtoul(pos[3], NULL, 10);
+            if (npos >= 4) {
+                if (parse_u32_strict(pos[3], &limit) != VIREO_OK || limit == 0) {
+                    fprintf(stderr, "error: invalid limit value '%s'\n", pos[3]);
+                    goto out;
+                }
+            }
         }
         uint32_t flags = VIREO_OPEN_READ_ONLY | (salvage ? VIREO_OPEN_SALVAGE_MODE : 0u);
         vireo_db *db = NULL;
@@ -486,7 +518,11 @@ int main(int argc, char **argv) {
 
     if (strcmp(cmd, "export") == 0 && npos >= 2) {
         const char *cat = (npos >= 3 && strcmp(pos[2], "all") != 0) ? pos[2] : NULL;
-        uint32_t limit = (npos >= 4) ? (uint32_t)strtoul(pos[3], NULL, 10) : 0u;
+        uint32_t limit = 0u;
+        if (npos >= 4 && parse_u32_strict(pos[3], &limit) != VIREO_OK) {
+            fprintf(stderr, "error: invalid limit value '%s'\n", pos[3]);
+            goto out;
+        }
         vireo_db *db = NULL;
         if (open_db(pos[1], VIREO_OPEN_READ_ONLY, &opts, &db) != VIREO_OK) goto out;
         vireo_query_t q;
@@ -562,7 +598,11 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(cmd, "rebuild-index") == 0 && npos >= 2) {
-        uint64_t pid = npos >= 3 ? (uint64_t)strtoull(pos[2], NULL, 10) : 0;
+        uint64_t pid = 0;
+        if (npos >= 3 && parse_u64_strict(pos[2], &pid) != VIREO_OK) {
+            fprintf(stderr, "error: invalid partition id '%s'\n", pos[2]);
+            goto out;
+        }
         vireo_db *db = NULL;
         if (open_db(pos[1], 0, &opts, &db) != VIREO_OK) goto out;
         int err = vireo_rebuild_index(db, pid);
@@ -636,10 +676,15 @@ int main(int argc, char **argv) {
 
     if (strcmp(cmd, "sync-export") == 0 && npos >= 5) {
         const char *cat = strcmp(pos[2], "all") == 0 ? NULL : pos[2];
-        uint64_t since_seq = (uint64_t)strtoull(pos[3], NULL, 10);
+        uint64_t since_seq = 0;
+        if (parse_u64_strict(pos[3], &since_seq) != VIREO_OK) {
+            fprintf(stderr, "error: invalid since_seq value '%s'\n", pos[3]);
+            goto out;
+        }
         vireo_db *db = NULL;
         if (open_db(pos[1], VIREO_OPEN_READ_ONLY, &opts, &db) != VIREO_OK) goto out;
         vireo_sync_stats_t st;
+        memset(&st, 0, sizeof(st));
         int err = opts.has_sign_key
             ? vireo_sync_export_signed(db, cat, since_seq, pos[4], &opts.sign_key, &st)
             : vireo_sync_export(db, cat, since_seq, pos[4], &st);
@@ -654,6 +699,7 @@ int main(int argc, char **argv) {
 
     if (strcmp(cmd, "sync-verify") == 0 && npos >= 2) {
         vireo_sync_stats_t st;
+        memset(&st, 0, sizeof(st));
         int err = opts.has_sign_key
             ? vireo_sync_verify_signed(pos[1], &opts.sign_key, &st)
             : vireo_sync_verify(pos[1], &st);
@@ -669,6 +715,7 @@ int main(int argc, char **argv) {
         vireo_db *db = NULL;
         if (open_db(pos[1], VIREO_OPEN_CREATE, &opts, &db) != VIREO_OK) goto out;
         vireo_sync_stats_t st;
+        memset(&st, 0, sizeof(st));
         int err = opts.has_sign_key
             ? vireo_sync_import_signed(db, pos[2], &opts.sign_key, &st)
             : vireo_sync_import(db, pos[2], &st);

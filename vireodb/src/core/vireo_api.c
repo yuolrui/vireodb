@@ -87,6 +87,7 @@ vireo_err_class_t vireo_error_class(int err) {
         case VIREO_ERR_UNSUPPORTED:
         case VIREO_ERR_READ_ONLY:
         case VIREO_ERR_PARTITION_DELETED:
+        case VIREO_ERR_LIMIT_REACHED:
             return VIREO_ERR_CLASS_CALLER;
         default:
             return VIREO_ERR_CLASS_FATAL;

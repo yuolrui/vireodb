@@ -184,6 +184,7 @@ static void compute_envelope_tag(const uint8_t mac_key[32],
     vireo_sha256_update(&ctx, inner, 32);
     vireo_sha256_final(&ctx, tag);
 
+    vireo_guard_zeroize(&ctx, sizeof(ctx));
     vireo_guard_zeroize(kpad, sizeof(kpad));
     vireo_guard_zeroize(ipad, sizeof(ipad));
     vireo_guard_zeroize(opad, sizeof(opad));
@@ -213,7 +214,10 @@ int vireo_guard_encrypt(const vireo_key_t *key,
     }
     *out_buf = NULL;
     *out_len = 0;
-    if (len > SIZE_MAX - VIREO_CRYPTO_OVERHEAD) return VIREO_ERR_TOO_LARGE;
+    if (len > SIZE_MAX - VIREO_CRYPTO_OVERHEAD ||
+        (uint64_t)len > (uint64_t)UINT32_MAX * 64u) {
+        return VIREO_ERR_TOO_LARGE;
+    }
 
     size_t total = VIREO_CRYPTO_OVERHEAD + len;
     uint8_t *buf = (uint8_t *)malloc(total);
