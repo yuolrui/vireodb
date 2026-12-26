@@ -1838,9 +1838,13 @@ static int copy_tree_recursive(const char *src, const char *dst, uint32_t dir_mo
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
         if (strcmp(ent->d_name, "locks") == 0 || strcmp(ent->d_name, "tmp") == 0) continue;
         char sp[VIREO_MAX_PATH_LEN], dp[VIREO_MAX_PATH_LEN];
-        if (vireo_os_join_path(sp, sizeof(sp), src, ent->d_name) != VIREO_OK ||
-            vireo_os_join_path(dp, sizeof(dp), dst, ent->d_name) != VIREO_OK) {
-            continue;
+        int jerr = vireo_os_join_path(sp, sizeof(sp), src, ent->d_name);
+        if (jerr == VIREO_OK) {
+            jerr = vireo_os_join_path(dp, sizeof(dp), dst, ent->d_name);
+        }
+        if (jerr != VIREO_OK) {
+            closedir(d);
+            return jerr;
         }
         DIR *sub = opendir(sp);
         if (sub) {
@@ -1861,6 +1865,22 @@ int vireo_internal_backup(vireo_db *db, const char *dest_dir) {
     if (!db || !dest_dir || !vireo_os_path_is_safe(dest_dir)) return VIREO_ERR_INVALID_ARG;
     char *rroot = realpath(db->root_dir, NULL);
     char *rdest = realpath(dest_dir, NULL);
+    if (!rdest) {
+        /* Resolve nearest existing ancestor so symlinked/relative non-existent subdirs are caught. */
+        char probe[VIREO_MAX_PATH_LEN];
+        snprintf(probe, sizeof(probe), "%s", dest_dir);
+        for (;;) {
+            char *sl = strrchr(probe, '/');
+            if (!sl) break;
+            if (sl == probe) {
+                probe[1] = '\0';
+            } else {
+                *sl = '\0';
+            }
+            rdest = realpath(probe, NULL);
+            if (rdest || strcmp(probe, "/") == 0) break;
+        }
+    }
     const char *rp = rroot ? rroot : db->root_dir;
     const char *dp = rdest ? rdest : dest_dir;
     size_t rlen = strlen(rp);
@@ -2004,6 +2024,7 @@ int vireo_internal_rotate_key(vireo_db *db, const vireo_key_t *new_key) {
     }
 
     /* Commit phase: atomically swap all staged files into place. */
+    int arch_updated = 0;
     for (size_t i = 0; i < item_cnt; i++) {
         err = vireo_os_rename(items[i].staged_path, items[i].target_path);
         if (err != VIREO_OK) goto stage_fail;
@@ -2013,25 +2034,20 @@ int vireo_internal_rotate_key(vireo_db *db, const vireo_key_t *new_key) {
         if (s && items[i].is_archived && items[i].new_size > 0) {
             s->meta.physical_bytes = items[i].new_size;
             (void)vireo_part_meta_save(db->root_dir, &s->meta, db->cfg.file_mode, 0);
+            arch_updated = 1;
         }
     }
+    if (arch_updated) {
+        (void)vireo_db_save_manifest_idx_locked(db);
+    }
 
-    /* Rotate WAL segment and remove old segment encrypted with old_key. */
+    /* Rotate WAL segment and remove ALL old WAL segments encrypted with old_key. */
     uint32_t old_seg = db->wal.active_seg;
     uint64_t ckpt_tx = db->wal.checkpoint_tx;
     vireo_wal_close(&db->wal);
-    char old_log[VIREO_MAX_PATH_LEN], old_idx[VIREO_MAX_PATH_LEN], wal_dir[VIREO_MAX_PATH_LEN];
+    char wal_dir[VIREO_MAX_PATH_LEN];
     if (vireo_os_join_path(wal_dir, sizeof(wal_dir), db->root_dir, "wal") == VIREO_OK) {
-        char ln[48], in[48];
-        snprintf(ln, sizeof(ln), "wal-%04u.log", old_seg);
-        snprintf(in, sizeof(in), "wal-%04u.idx", old_seg);
-        if (vireo_os_join_path(old_log, sizeof(old_log), wal_dir, ln) == VIREO_OK) {
-            (void)vireo_os_unlink(old_log);
-        }
-        if (vireo_os_join_path(old_idx, sizeof(old_idx), wal_dir, in) == VIREO_OK) {
-            (void)vireo_os_unlink(old_idx);
-        }
-        (void)vireo_os_fsync_dir(wal_dir);
+        (void)vireo_os_clean_dir_files(wal_dir);
     }
 
     db->cfg.encryption_key = *new_key;
