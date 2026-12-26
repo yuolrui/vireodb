@@ -32,14 +32,15 @@ void vireo_log_emit(vireo_logger_t *logger, vireo_log_level_t level, const char 
     if (!fmt) return;
     if (logger && level < logger->level) return;
 
-    int64_t now = vireo_os_now_utc_ms();
+    uint64_t now_mono = vireo_os_now_mono_ms();
     if (logger && logger->rate_window_ms > 0 && level <= VIREO_LOG_WARN) {
         if (logger->last_emit_ms > 0 &&
-            (uint64_t)(now - logger->last_emit_ms) < logger->rate_window_ms) {
+            now_mono >= (uint64_t)logger->last_emit_ms &&
+            (now_mono - (uint64_t)logger->last_emit_ms) < logger->rate_window_ms) {
             logger->suppressed++;
             return;
         }
-        logger->last_emit_ms = now;
+        logger->last_emit_ms = (int64_t)now_mono;
     }
 
     char body[512];

@@ -499,10 +499,11 @@ int main(int argc, char **argv) {
         int ok = (rep.compatible && rep.corrupt_manifests == 0 &&
                   herr == VIREO_OK && h.status != VIREO_HEALTH_CRITICAL &&
                   verr == VIREO_OK && bad == 0);
-        printf("backup_valid=%d compatible=%d corrupt_manifests=%u health=%s "
+        printf("backup_valid=%d compatible=%d corrupt_manifests=%u health=%s lock_supported=%d "
                "checked=%llu bad=%llu status=%s\n",
                ok, rep.compatible, rep.corrupt_manifests,
                herr == VIREO_OK ? health_name(h.status) : "UNKNOWN",
+               herr == VIREO_OK ? h.lock_supported : 0,
                (unsigned long long)checked, (unsigned long long)bad,
                vireo_strerror(verr));
         rc = ok ? 0 : 2;

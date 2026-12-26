@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -191,11 +192,14 @@ int vireo_sync_export(vireo_db *db,
     if (stats) memset(stats, 0, sizeof(*stats));
     (void)vireo_flush(db, 0);
 
+    static _Atomic uint64_t sync_tmp_seq = 0;
+    uint64_t tseq = atomic_fetch_add_explicit(&sync_tmp_seq, 1u, memory_order_relaxed) + 1u;
     char tmp_path[VIREO_MAX_PATH_LEN];
-    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", bundle_path, (long)getpid());
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%llu",
+                     bundle_path, (long)getpid(), (unsigned long long)tseq);
     if (n < 0 || (size_t)n >= sizeof(tmp_path)) return VIREO_ERR_TOO_LARGE;
 
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) return vireo_os_errno_to_vireo(errno);
 
     uint8_t hdr[VIREO_SYNC_HDR_SIZE];
@@ -279,7 +283,7 @@ int vireo_sync_export(vireo_db *db,
     }
 
     /* Compute SHA-256 over final header + payload and append trailer. */
-    int rfd = open(tmp_path, O_RDWR);
+    int rfd = open(tmp_path, O_RDWR | O_CLOEXEC);
     if (rfd < 0) {
         err = vireo_os_errno_to_vireo(errno);
         (void)vireo_os_unlink(tmp_path);
@@ -321,6 +325,20 @@ int vireo_sync_export(vireo_db *db,
         (void)vireo_os_unlink(tmp_path);
         return err;
     }
+    const char *slash = strrchr(bundle_path, '/');
+    if (slash) {
+        char pdir[VIREO_MAX_PATH_LEN];
+        size_t plen = (size_t)(slash - bundle_path);
+        if (plen == 0) {
+            (void)vireo_os_fsync_dir("/");
+        } else if (plen < sizeof(pdir)) {
+            memcpy(pdir, bundle_path, plen);
+            pdir[plen] = '\0';
+            (void)vireo_os_fsync_dir(pdir);
+        }
+    } else {
+        (void)vireo_os_fsync_dir(".");
+    }
 
     if (stats) {
         stats->exported = exported;
@@ -349,7 +367,7 @@ static int verify_bundle_fd(int fd,
     if (err != VIREO_OK) return err;
     (void)min_seq;
 
-    if (VIREO_SYNC_HDR_SIZE + payload_len + VIREO_SYNC_TRL_SIZE != file_size) {
+    if (payload_len != file_size - VIREO_SYNC_HDR_SIZE - VIREO_SYNC_TRL_SIZE) {
         return VIREO_ERR_CORRUPT;
     }
 

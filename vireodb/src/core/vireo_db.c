@@ -1767,6 +1767,14 @@ int vireo_internal_backup(vireo_db *db, const char *dest_dir) {
                 (void)vireo_os_mkdir_p(p, db->cfg.dir_mode);
             }
         }
+        char lpath[VIREO_MAX_PATH_LEN];
+        if (vireo_os_join_path(lpath, sizeof(lpath), dest_dir, "locks/vireo.lock") == VIREO_OK) {
+            int lfd = -1;
+            if (vireo_os_open_rw(lpath, db->cfg.file_mode, 1, &lfd) == VIREO_OK) {
+                (void)vireo_os_fsync(lfd);
+                (void)vireo_os_close(lfd);
+            }
+        }
     }
     vireo_db_unlock_write(db);
     return err;
