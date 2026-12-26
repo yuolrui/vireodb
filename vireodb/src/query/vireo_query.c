@@ -108,8 +108,10 @@ static int match_record(const vireo_query_t *q, const vireo_record_t *r, uint64_
             const vireo_kv_t *kv = &r->extras[i];
             if (!kv->key || strcmp(kv->key, q->kv_key) != 0) continue;
             if (q->kv_has_eq_str) {
+                size_t elen = q->kv_eq_str ? strlen(q->kv_eq_str) : 0u;
                 if (kv->type == VIREO_VAL_STRING && kv->data &&
-                    strcmp((const char *)kv->data, q->kv_eq_str) == 0) {
+                    kv->data_len == elen &&
+                    (elen == 0 || memcmp(kv->data, q->kv_eq_str, elen) == 0)) {
                     found = 1;
                     break;
                 }
@@ -137,6 +139,15 @@ static int idx_entry_may_match(const vireo_query_t *q, const vireo_idx_entry_t *
     if (q->has_start_ts && e->max_ts_ms < q->start_ts_ms) return 0;
     if (q->has_end_ts && e->min_ts_ms > q->end_ts_ms) return 0;
     if (q->level_mask != 0 && (e->level_mask & q->level_mask) == 0) return 0;
+    if ((q->has_min_level || q->has_max_level) && e->level_mask != 0) {
+        uint32_t lo = q->has_min_level ? q->min_level : 0u;
+        uint32_t hi = q->has_max_level ? q->max_level : 31u;
+        if (lo > hi || lo >= 32u) return 0;
+        if (hi >= 32u) hi = 31u;
+        uint32_t range_mask = 0u;
+        for (uint32_t lv = lo; lv <= hi; lv++) range_mask |= (1u << lv);
+        if ((e->level_mask & range_mask) == 0) return 0;
+    }
     if (q->device_id && q->device_id[0] && e->device_bloom != 0) {
         if (!vireo_bloom_may_contain_str(e->device_bloom, q->device_id)) return 0;
     }
@@ -210,6 +221,10 @@ static int open_part_for_cursor(vireo_cursor *c, const snap_part_t *sp) {
     err = vireo_os_file_size(path, &fsz);
     if (err != VIREO_OK) {
         vireo_os_close(fd);
+        if (c->cur_tmp_vdb[0]) {
+            (void)vireo_os_unlink(c->cur_tmp_vdb);
+            c->cur_tmp_vdb[0] = '\0';
+        }
         return err;
     }
 

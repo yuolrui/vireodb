@@ -36,7 +36,9 @@ vireoctl stats <db_dir>
 vireoctl health <db_dir>
 vireoctl partitions <db_dir>
 vireoctl recent <db_dir> [category|all] [limit]
+vireoctl [--redact] export <db_dir> [category|all] [limit]
 vireoctl verify <db_dir>
+vireoctl verify-backup <backup_dir>
 vireoctl rebuild-index <db_dir> [part_id]
 vireoctl salvage <db_dir> [limit]
 vireoctl backup <db_dir> <dest_dir>
@@ -66,6 +68,8 @@ vireoctl sync-import <db_dir> <bundle_path>
 ## 3. 在线备份与恢复
 
 - 使用 `vireo_backup(db, "/path/to/backup_dir")` 创建一致备份；不要在写入期间直接 `cp -r` 数据目录。
+- 备份完成后可执行 `vireoctl verify-backup /path/to/backup_dir` 校验格式兼容、清单完整性、健康状态与全部 `.vdb`/`.vza` 记录哈希链。
+- 导出日志排查时可附加 `--redact`（`vireoctl --redact export <db_dir> all`），以流式 JSONL 输出并脱敏 `src_ip`/`dst_ip`/`user`/`session_id`/`request_id`。
 - 恢复时将备份目录作为新的 `vireo_open()` 路径打开，启动时会自动完成 WAL 重放与完整性校验。
 
 ## 4. 故障排查

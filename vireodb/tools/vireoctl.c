@@ -12,6 +12,7 @@ typedef struct cli_opts {
     vireo_key_t key;
     int has_new_key;
     vireo_key_t new_key;
+    int redact;
 } cli_opts_t;
 
 static const char *part_state_name(vireo_part_state_t st) {
@@ -103,7 +104,8 @@ static void print_usage(const char *prog) {
         "  --key-file <path>      32-byte raw or 64-char hex encryption key file\n"
         "  --key-id <id>          Encryption key ID (uint32)\n"
         "  --new-key-file <path>  New encryption key file (for rotate-key)\n"
-        "  --new-key-id <id>      New encryption key ID (for rotate-key)\n\n"
+        "  --new-key-id <id>      New encryption key ID (for rotate-key)\n"
+        "  --redact               Mask sensitive fields (IP/user/session/request) on export\n\n"
         "Commands:\n"
         "  version\n"
         "  info <db_dir>\n"
@@ -111,7 +113,9 @@ static void print_usage(const char *prog) {
         "  health <db_dir>\n"
         "  partitions <db_dir>\n"
         "  recent <db_dir> [category|all] [limit]\n"
+        "  export <db_dir> [category|all] [limit]\n"
         "  verify <db_dir>\n"
+        "  verify-backup <backup_dir>\n"
         "  rebuild-index <db_dir> [part_id]\n"
         "  salvage <db_dir> [limit]\n"
         "  backup <db_dir> <dest_dir>\n"
@@ -161,6 +165,85 @@ static void print_records(const vireo_result_t *res) {
     }
 }
 
+static void fprint_json_str(FILE *fp, const char *s) {
+    if (!s) {
+        fputs("null", fp);
+        return;
+    }
+    fputc('"', fp);
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        switch (*p) {
+            case '"':  fputs("\\\"", fp); break;
+            case '\\': fputs("\\\\", fp); break;
+            case '\b': fputs("\\b", fp);  break;
+            case '\f': fputs("\\f", fp);  break;
+            case '\n': fputs("\\n", fp);  break;
+            case '\r': fputs("\\r", fp);  break;
+            case '\t': fputs("\\t", fp);  break;
+            default:
+                if (*p < 0x20u) fprintf(fp, "\\u%04x", (unsigned)*p);
+                else fputc((int)*p, fp);
+                break;
+        }
+    }
+    fputc('"', fp);
+}
+
+static void mask_ip(const char *ip, char *out, size_t out_sz) {
+    if (!ip || ip[0] == '\0') { out[0] = '\0'; return; }
+    const char *dot = strrchr(ip, '.');
+    if (dot) {
+        size_t keep = (size_t)(dot - ip);
+        if (keep + 4u < out_sz) {
+            memcpy(out, ip, keep);
+            memcpy(out + keep, ".*", 3u);
+            return;
+        }
+    }
+    const char *colon = strrchr(ip, ':');
+    if (colon) {
+        size_t keep = (size_t)(colon - ip);
+        if (keep + 4u < out_sz) {
+            memcpy(out, ip, keep);
+            memcpy(out + keep, ":*", 3u);
+            return;
+        }
+    }
+    snprintf(out, out_sz, "***");
+}
+
+static void print_record_jsonl(const vireo_record_t *r, int redact) {
+    char sip[64], dip[64];
+    const char *src_ip = r->src_ip;
+    const char *dst_ip = r->dst_ip;
+    const char *user = r->user;
+    const char *sess = r->session_id;
+    const char *req = r->request_id;
+    if (redact) {
+        if (src_ip) { mask_ip(src_ip, sip, sizeof(sip)); src_ip = sip; }
+        if (dst_ip) { mask_ip(dst_ip, dip, sizeof(dip)); dst_ip = dip; }
+        if (user) user = "***";
+        if (sess) sess = "***";
+        if (req) req = "***";
+    }
+    printf("{\"seq\":%llu,\"ts_ms\":%lld,\"category\":",
+           (unsigned long long)r->seq, (long long)r->ts_ms);
+    fprint_json_str(stdout, r->category ? r->category : "audit");
+    printf(",\"level\":%u,\"event_type\":%u,\"device_id\":",
+           (unsigned)r->level, r->event_type);
+    fprint_json_str(stdout, r->device_id);
+    fputs(",\"src_ip\":", stdout);     fprint_json_str(stdout, src_ip);
+    fputs(",\"dst_ip\":", stdout);     fprint_json_str(stdout, dst_ip);
+    fputs(",\"action\":", stdout);     fprint_json_str(stdout, r->action);
+    fputs(",\"policy\":", stdout);     fprint_json_str(stdout, r->policy);
+    fputs(",\"result\":", stdout);     fprint_json_str(stdout, r->result);
+    fputs(",\"user\":", stdout);       fprint_json_str(stdout, user);
+    fputs(",\"session_id\":", stdout); fprint_json_str(stdout, sess);
+    fputs(",\"request_id\":", stdout); fprint_json_str(stdout, req);
+    fputs(",\"message\":", stdout);    fprint_json_str(stdout, r->message);
+    puts("}");
+}
+
 static int parse_args(int argc, char **argv, cli_opts_t *opts, char **pos, int *pos_cnt, int max_pos) {
     memset(opts, 0, sizeof(*opts));
     *pos_cnt = 0;
@@ -182,6 +265,11 @@ static int parse_args(int argc, char **argv, cli_opts_t *opts, char **pos, int *
         } else if (strcmp(argv[i], "--new-key-id") == 0 && i + 1 < argc) {
             new_key_id = (uint32_t)strtoul(argv[++i], NULL, 10);
             got_new_key_id = 1;
+        } else if (strcmp(argv[i], "--redact") == 0) {
+            opts->redact = 1;
+        } else if (strncmp(argv[i], "--", 2) == 0) {
+            fprintf(stderr, "error: unknown or incomplete option %s\n", argv[i]);
+            return VIREO_ERR_INVALID_ARG;
         } else if (*pos_cnt < max_pos) {
             pos[(*pos_cnt)++] = argv[i];
         } else {
@@ -345,6 +433,43 @@ int main(int argc, char **argv) {
         goto out;
     }
 
+    if (strcmp(cmd, "export") == 0 && npos >= 2) {
+        const char *cat = (npos >= 3 && strcmp(pos[2], "all") != 0) ? pos[2] : NULL;
+        uint32_t limit = (npos >= 4) ? (uint32_t)strtoul(pos[3], NULL, 10) : 0u;
+        vireo_db *db = NULL;
+        if (open_db(pos[1], VIREO_OPEN_READ_ONLY, &opts, &db) != VIREO_OK) goto out;
+        vireo_query_t q;
+        memset(&q, 0, sizeof(q));
+        q.category = cat;
+        q.order = VIREO_SORT_ASC;
+        q.include_archived = 1;
+        vireo_cursor *cur = NULL;
+        int err = vireo_cursor_open(db, &q, &cur);
+        if (err != VIREO_OK) {
+            fprintf(stderr, "error: vireo_cursor_open: %s\n", vireo_strerror(err));
+            vireo_close(db);
+            goto out;
+        }
+        uint64_t exported = 0;
+        for (;;) {
+            if (limit > 0 && exported >= limit) break;
+            vireo_record_t rec;
+            int has_row = 0;
+            err = vireo_cursor_next(cur, &rec, &has_row);
+            if (err != VIREO_OK || !has_row) break;
+            print_record_jsonl(&rec, opts.redact);
+            exported++;
+        }
+        vireo_cursor_close(cur);
+        vireo_close(db);
+        if (err != VIREO_OK) {
+            fprintf(stderr, "error: vireo_cursor_next: %s\n", vireo_strerror(err));
+            goto out;
+        }
+        rc = 0;
+        goto out;
+    }
+
     if (strcmp(cmd, "verify") == 0 && npos >= 2) {
         vireo_db *db = NULL;
         if (open_db(pos[1], VIREO_OPEN_READ_ONLY, &opts, &db) != VIREO_OK) goto out;
@@ -354,6 +479,33 @@ int main(int argc, char **argv) {
         printf("checked=%llu bad=%llu status=%s\n",
                (unsigned long long)checked, (unsigned long long)bad, vireo_strerror(err));
         rc = (err == VIREO_OK && bad == 0) ? 0 : 2;
+        goto out;
+    }
+
+    if (strcmp(cmd, "verify-backup") == 0 && npos >= 2) {
+        vireo_upgrade_report_t rep;
+        int uerr = vireo_check_upgrade(pos[1], &rep);
+        if (uerr != VIREO_OK) {
+            fprintf(stderr, "error: vireo_check_upgrade: %s\n", vireo_strerror(uerr));
+            goto out;
+        }
+        vireo_db *db = NULL;
+        if (open_db(pos[1], VIREO_OPEN_READ_ONLY, &opts, &db) != VIREO_OK) goto out;
+        vireo_health_t h;
+        int herr = vireo_get_health(db, &h);
+        uint64_t checked = 0, bad = 0;
+        int verr = vireo_verify_integrity(db, 0, &checked, &bad);
+        vireo_close(db);
+        int ok = (rep.compatible && rep.corrupt_manifests == 0 &&
+                  herr == VIREO_OK && h.status != VIREO_HEALTH_CRITICAL &&
+                  verr == VIREO_OK && bad == 0);
+        printf("backup_valid=%d compatible=%d corrupt_manifests=%u health=%s "
+               "checked=%llu bad=%llu status=%s\n",
+               ok, rep.compatible, rep.corrupt_manifests,
+               herr == VIREO_OK ? health_name(h.status) : "UNKNOWN",
+               (unsigned long long)checked, (unsigned long long)bad,
+               vireo_strerror(verr));
+        rc = ok ? 0 : 2;
         goto out;
     }
 
