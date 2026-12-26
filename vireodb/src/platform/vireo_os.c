@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -427,9 +428,10 @@ int vireo_os_atomic_write(const char *path,
     /* Prefer same directory as destination so rename() is guaranteed atomic */
     (void)tmp_dir;
     char tmp_path[VIREO_MAX_PATH_LEN];
-    static uint64_t tmp_seq = 0;
+    static _Atomic uint64_t tmp_seq = 0;
+    uint64_t seq_id = atomic_fetch_add_explicit(&tmp_seq, 1u, memory_order_relaxed) + 1u;
     int n = snprintf(tmp_path, sizeof(tmp_path), "%s/.%s.%lu.%llu.tmp",
-                     pdir, base, (unsigned long)getpid(), (unsigned long long)(++tmp_seq));
+                     pdir, base, (unsigned long)getpid(), (unsigned long long)seq_id);
     if (n < 0 || (size_t)n >= sizeof(tmp_path)) return VIREO_ERR_TOO_LARGE;
 
     int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, (mode_t)mode);

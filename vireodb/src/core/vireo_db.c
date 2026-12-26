@@ -999,8 +999,13 @@ int vireo_internal_open(const char *path, const vireo_config_t *config, vireo_db
     uint64_t wal_corrupt = 0;
     uint32_t max_seg = db->meta.wal_active_seg;
     const vireo_key_t *enc_key = db->encrypted ? &db->cfg.encryption_key : NULL;
-    if (vireo_wal_recover(path, db->meta.wal_checkpoint_tx, !db->read_only,
-                          enc_key, &wrecs, &wcount, &max_tx, &wal_corrupt, &max_seg) == VIREO_OK) {
+    int werr = vireo_wal_recover(path, db->meta.wal_checkpoint_tx, !db->read_only,
+                                 enc_key, &wrecs, &wcount, &max_tx, &wal_corrupt, &max_seg);
+    if (werr == VIREO_ERR_AUTH_FAILED) {
+        err = VIREO_ERR_AUTH_FAILED;
+        goto fail;
+    }
+    if (werr == VIREO_OK) {
         if (wal_corrupt > 0) {
             db->corrupt_records += wal_corrupt;
             db->degraded_corrupt = 1;

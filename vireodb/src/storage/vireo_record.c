@@ -375,6 +375,7 @@ int vireo_record_decode(const uint8_t *buf,
         pos += 4;
         if (klen > end - pos) goto corrupt;
         kvs[i].key = arena_copy_str(&a, buf + pos, klen);
+        if (klen > 0 && !kvs[i].key) goto corrupt;
         kvs[i].key_len = klen;
         kvs[i].type = (vireo_val_type_t)t;
         pos += klen;

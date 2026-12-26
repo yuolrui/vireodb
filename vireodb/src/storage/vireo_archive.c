@@ -178,7 +178,9 @@ static int parse_and_verify_archive(const uint8_t *buf,
     uint64_t comp_len = vireo_get_u64(buf + 32);
     uint32_t comp_crc = vireo_get_u32(buf + 56);
 
-    if (VIREO_ARCH_HDR_LEN + comp_len != len) return VIREO_ERR_ARCHIVE;
+    if (comp_len != len - VIREO_ARCH_HDR_LEN) return VIREO_ERR_ARCHIVE;
+    if (orig_len > 256u * 1024u * 1024u) return VIREO_ERR_ARCHIVE;
+    if ((flags & 1u) && orig_len != comp_len) return VIREO_ERR_ARCHIVE;
     if (vireo_crc32(buf + VIREO_ARCH_HDR_LEN, (size_t)comp_len) != comp_crc) {
         return VIREO_ERR_CHECKSUM;
     }

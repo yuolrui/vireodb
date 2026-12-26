@@ -411,6 +411,11 @@ int vireo_wal_recover(const char *root_dir,
                                                    &plain, &plain_len);
                     free(payload);
                     if (derr != VIREO_OK) {
+                        if (derr == VIREO_ERR_AUTH_FAILED) {
+                            vireo_os_close(fd);
+                            err = VIREO_ERR_AUTH_FAILED;
+                            goto fail;
+                        }
                         corrupt_frames++;
                         need_trunc = 1;
                         break;
