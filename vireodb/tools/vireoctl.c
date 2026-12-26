@@ -12,6 +12,8 @@ typedef struct cli_opts {
     vireo_key_t key;
     int has_new_key;
     vireo_key_t new_key;
+    int has_sign_key;
+    vireo_key_t sign_key;
     int redact;
 } cli_opts_t;
 
@@ -105,6 +107,8 @@ static void print_usage(const char *prog) {
         "  --key-id <id>          Encryption key ID (uint32)\n"
         "  --new-key-file <path>  New encryption key file (for rotate-key)\n"
         "  --new-key-id <id>      New encryption key ID (for rotate-key)\n"
+        "  --sign-key-file <path> 32-byte raw or 64-char hex HMAC key file (for sync-*)\n"
+        "  --sign-key-id <id>     HMAC signing key ID (uint32, for sync-*)\n"
         "  --redact               Mask sensitive fields (IP/user/session/request) on export\n\n"
         "Commands:\n"
         "  version\n"
@@ -120,6 +124,7 @@ static void print_usage(const char *prog) {
         "  salvage <db_dir> [limit]\n"
         "  backup <db_dir> <dest_dir>\n"
         "  backup-meta <db_dir> <dest_dir>\n"
+        "  migrate <db_dir> <meta_backup_dir>\n"
         "  maint <db_dir>\n"
         "  rotate-key <db_dir>\n"
         "  sync-export <db_dir> <category|all> <since_seq> <bundle_path>\n"
@@ -249,10 +254,13 @@ static int parse_args(int argc, char **argv, cli_opts_t *opts, char **pos, int *
     *pos_cnt = 0;
     const char *key_file = NULL;
     const char *new_key_file = NULL;
+    const char *sign_key_file = NULL;
     uint32_t key_id = 0;
     uint32_t new_key_id = 0;
+    uint32_t sign_key_id = 0;
     int got_key_id = 0;
     int got_new_key_id = 0;
+    int got_sign_key_id = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--key-file") == 0 && i + 1 < argc) {
@@ -265,6 +273,11 @@ static int parse_args(int argc, char **argv, cli_opts_t *opts, char **pos, int *
         } else if (strcmp(argv[i], "--new-key-id") == 0 && i + 1 < argc) {
             new_key_id = (uint32_t)strtoul(argv[++i], NULL, 10);
             got_new_key_id = 1;
+        } else if (strcmp(argv[i], "--sign-key-file") == 0 && i + 1 < argc) {
+            sign_key_file = argv[++i];
+        } else if (strcmp(argv[i], "--sign-key-id") == 0 && i + 1 < argc) {
+            sign_key_id = (uint32_t)strtoul(argv[++i], NULL, 10);
+            got_sign_key_id = 1;
         } else if (strcmp(argv[i], "--redact") == 0) {
             opts->redact = 1;
         } else if (strncmp(argv[i], "--", 2) == 0) {
@@ -299,6 +312,21 @@ static int parse_args(int argc, char **argv, cli_opts_t *opts, char **pos, int *
         }
         opts->has_new_key = 1;
     }
+    if (sign_key_file) {
+        if (!got_sign_key_id) {
+            fprintf(stderr, "error: --sign-key-file requires --sign-key-id\n");
+            vireo_guard_zeroize(&opts->key, sizeof(opts->key));
+            vireo_guard_zeroize(&opts->new_key, sizeof(opts->new_key));
+            return VIREO_ERR_INVALID_ARG;
+        }
+        int err = load_key_file(sign_key_file, sign_key_id, &opts->sign_key);
+        if (err != VIREO_OK) {
+            vireo_guard_zeroize(&opts->key, sizeof(opts->key));
+            vireo_guard_zeroize(&opts->new_key, sizeof(opts->new_key));
+            return err;
+        }
+        opts->has_sign_key = 1;
+    }
     return VIREO_OK;
 }
 
@@ -310,6 +338,7 @@ int main(int argc, char **argv) {
     if (parse_args(argc, argv, &opts, pos, &npos, 16) != VIREO_OK || npos < 1) {
         vireo_guard_zeroize(&opts.key, sizeof(opts.key));
         vireo_guard_zeroize(&opts.new_key, sizeof(opts.new_key));
+        vireo_guard_zeroize(&opts.sign_key, sizeof(opts.sign_key));
         print_usage(argv[0]);
         return 1;
     }
@@ -559,6 +588,19 @@ int main(int argc, char **argv) {
         goto out;
     }
 
+    if (strcmp(cmd, "migrate") == 0 && npos >= 3) {
+        vireo_upgrade_report_t rep;
+        int err = vireo_migrate_db(pos[1], pos[2], &rep);
+        if (err != VIREO_OK) {
+            fprintf(stderr, "error: vireo_migrate_db: %s (%s)\n", vireo_strerror(err), rep.detail);
+            goto out;
+        }
+        printf("migrate ok backup=%s db_format=%u lib_format=%u compatible=%d detail=%s\n",
+               pos[2], rep.db_format_version, rep.lib_format_version, rep.compatible, rep.detail);
+        rc = 0;
+        goto out;
+    }
+
     if (strcmp(cmd, "maint") == 0 && npos >= 2) {
         vireo_db *db = NULL;
         if (open_db(pos[1], 0, &opts, &db) != VIREO_OK) goto out;
@@ -576,23 +618,27 @@ int main(int argc, char **argv) {
         vireo_db *db = NULL;
         if (open_db(pos[1], VIREO_OPEN_READ_ONLY, &opts, &db) != VIREO_OK) goto out;
         vireo_sync_stats_t st;
-        int err = vireo_sync_export(db, cat, since_seq, pos[4], &st);
+        int err = opts.has_sign_key
+            ? vireo_sync_export_signed(db, cat, since_seq, pos[4], &opts.sign_key, &st)
+            : vireo_sync_export(db, cat, since_seq, pos[4], &st);
         vireo_close(db);
         if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); goto out; }
-        printf("exported=%llu max_seq=%llu bytes=%llu\n",
+        printf("exported=%llu max_seq=%llu bytes=%llu signed=%d sign_key_id=%u\n",
                (unsigned long long)st.exported, (unsigned long long)st.max_seq,
-               (unsigned long long)st.bundle_bytes);
+               (unsigned long long)st.bundle_bytes, st.is_signed, st.sign_key_id);
         rc = 0;
         goto out;
     }
 
     if (strcmp(cmd, "sync-verify") == 0 && npos >= 2) {
         vireo_sync_stats_t st;
-        int err = vireo_sync_verify(pos[1], &st);
+        int err = opts.has_sign_key
+            ? vireo_sync_verify_signed(pos[1], &opts.sign_key, &st)
+            : vireo_sync_verify(pos[1], &st);
         if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); goto out; }
-        printf("valid=1 records=%llu max_seq=%llu bytes=%llu\n",
+        printf("valid=1 records=%llu max_seq=%llu bytes=%llu signed=%d sign_key_id=%u\n",
                (unsigned long long)st.exported, (unsigned long long)st.max_seq,
-               (unsigned long long)st.bundle_bytes);
+               (unsigned long long)st.bundle_bytes, st.is_signed, st.sign_key_id);
         rc = 0;
         goto out;
     }
@@ -601,11 +647,13 @@ int main(int argc, char **argv) {
         vireo_db *db = NULL;
         if (open_db(pos[1], VIREO_OPEN_CREATE, &opts, &db) != VIREO_OK) goto out;
         vireo_sync_stats_t st;
-        int err = vireo_sync_import(db, pos[2], &st);
+        int err = opts.has_sign_key
+            ? vireo_sync_import_signed(db, pos[2], &opts.sign_key, &st)
+            : vireo_sync_import(db, pos[2], &st);
         vireo_close(db);
-        printf("imported=%llu skipped_dup=%llu failed=%llu status=%s\n",
+        printf("imported=%llu skipped_dup=%llu failed=%llu signed=%d sign_key_id=%u status=%s\n",
                (unsigned long long)st.imported, (unsigned long long)st.skipped_dup,
-               (unsigned long long)st.failed, vireo_strerror(err));
+               (unsigned long long)st.failed, st.is_signed, st.sign_key_id, vireo_strerror(err));
         rc = err == VIREO_OK ? 0 : 1;
         goto out;
     }
@@ -615,5 +663,6 @@ int main(int argc, char **argv) {
 out:
     vireo_guard_zeroize(&opts.key, sizeof(opts.key));
     vireo_guard_zeroize(&opts.new_key, sizeof(opts.new_key));
+    vireo_guard_zeroize(&opts.sign_key, sizeof(opts.sign_key));
     return rc;
 }

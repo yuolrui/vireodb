@@ -95,41 +95,54 @@ void vireo_chacha20_xor(const uint8_t key[32],
     vireo_guard_zeroize(state, sizeof(state));
 }
 
-void vireo_hmac_sha256(const uint8_t *key,
-                       size_t key_len,
-                       const uint8_t *data,
-                       size_t data_len,
-                       uint8_t out[32]) {
+void vireo_hmac_sha256_init(vireo_hmac_sha256_ctx_t *ctx, const uint8_t *key, size_t key_len) {
     uint8_t kpad[64];
+    uint8_t ipad[64];
     memset(kpad, 0, sizeof(kpad));
     if (key && key_len > 64u) {
         vireo_sha256(key, key_len, kpad);
     } else if (key && key_len > 0) {
         memcpy(kpad, key, key_len);
     }
-
-    uint8_t ipad[64], opad[64];
-    for (size_t i = 0; i < 64; i++) {
+    for (size_t i = 0; i < 64u; i++) {
         ipad[i] = (uint8_t)(kpad[i] ^ 0x36u);
-        opad[i] = (uint8_t)(kpad[i] ^ 0x5cu);
+        ctx->opad[i] = (uint8_t)(kpad[i] ^ 0x5cu);
     }
-
-    uint8_t inner[32];
-    vireo_sha256_ctx_t ctx;
-    vireo_sha256_init(&ctx);
-    vireo_sha256_update(&ctx, ipad, 64);
-    if (data && data_len > 0) vireo_sha256_update(&ctx, data, data_len);
-    vireo_sha256_final(&ctx, inner);
-
-    vireo_sha256_init(&ctx);
-    vireo_sha256_update(&ctx, opad, 64);
-    vireo_sha256_update(&ctx, inner, 32);
-    vireo_sha256_final(&ctx, out);
-
+    vireo_sha256_init(&ctx->inner);
+    vireo_sha256_update(&ctx->inner, ipad, 64u);
     vireo_guard_zeroize(kpad, sizeof(kpad));
     vireo_guard_zeroize(ipad, sizeof(ipad));
-    vireo_guard_zeroize(opad, sizeof(opad));
-    vireo_guard_zeroize(inner, sizeof(inner));
+}
+
+void vireo_hmac_sha256_update(vireo_hmac_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
+    if (data && len > 0) {
+        vireo_sha256_update(&ctx->inner, data, len);
+    }
+}
+
+void vireo_hmac_sha256_final(vireo_hmac_sha256_ctx_t *ctx, uint8_t out[32]) {
+    uint8_t inner_digest[32];
+    vireo_sha256_final(&ctx->inner, inner_digest);
+
+    vireo_sha256_ctx_t outer;
+    vireo_sha256_init(&outer);
+    vireo_sha256_update(&outer, ctx->opad, 64u);
+    vireo_sha256_update(&outer, inner_digest, 32u);
+    vireo_sha256_final(&outer, out);
+
+    vireo_guard_zeroize(inner_digest, sizeof(inner_digest));
+    vireo_guard_zeroize(ctx, sizeof(*ctx));
+}
+
+void vireo_hmac_sha256(const uint8_t *key,
+                       size_t key_len,
+                       const uint8_t *data,
+                       size_t data_len,
+                       uint8_t out[32]) {
+    vireo_hmac_sha256_ctx_t ctx;
+    vireo_hmac_sha256_init(&ctx, key, key_len);
+    vireo_hmac_sha256_update(&ctx, data, data_len);
+    vireo_hmac_sha256_final(&ctx, out);
 }
 
 /* Derive independent encryption and MAC subkeys from master key via domain separation */

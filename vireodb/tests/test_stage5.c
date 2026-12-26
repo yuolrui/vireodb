@@ -1,6 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "vireodb.h"
+#include "vireo_archive.h"
+#include "vireo_crc.h"
+#include "vireo_manifest.h"
 #include "vireo_os.h"
 
 #include <assert.h>
@@ -578,6 +581,134 @@ static void test_salvage_and_concurrent_archive_query(void) {
     printf("[PASS] Concurrent archived queries + SALVAGE mode raw .vdb recovery without manifest\n");
 }
 
+static void test_signed_sync_migrate_and_archive_guard(void) {
+    const char *src_dir = "/tmp/vireo_s5_ss_src";
+    const char *dst_dir = "/tmp/vireo_s5_ss_dst";
+    const char *mig_bak = "/tmp/vireo_s5_mig_bak";
+    const char *u_bundle = "/tmp/vireo_s5_unsigned.vsync";
+    const char *s_bundle = "/tmp/vireo_s5_signed.vsync";
+    const char *bad_vza = "/tmp/vireo_s5_bad.vza";
+    const char *bad_out = "/tmp/vireo_s5_bad.out";
+    rm_tree(src_dir);
+    rm_tree(dst_dir);
+    rm_tree(mig_bak);
+    unlink(u_bundle);
+    unlink(s_bundle);
+    unlink(bad_vza);
+    unlink(bad_out);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE;
+    cfg.sync_mode = VIREO_SYNC_FULL;
+
+    vireo_db *src = NULL;
+    assert(vireo_open(src_dir, &cfg, &src) == VIREO_OK);
+    for (int i = 1; i <= 4; i++) {
+        vireo_record_t r;
+        memset(&r, 0, sizeof(r));
+        r.category = "audit";
+        r.level = VIREO_LOG_WARN;
+        r.event_type = 800u + (uint32_t)i;
+        r.device_id = "edge-sig-01";
+        r.action = "DENY";
+        r.message = "signed sync event";
+        r.idempotency_key = (uint64_t)(5000 + i);
+        assert(vireo_insert(src, &r) == VIREO_OK);
+    }
+    assert(vireo_flush(src, 1) == VIREO_OK);
+
+    vireo_key_t skey;
+    skey.key_id = 55u;
+    for (int i = 0; i < 32; i++) skey.bytes[i] = (uint8_t)(0x5Au ^ (uint8_t)(i * 3));
+
+    vireo_sync_stats_t st;
+    assert(vireo_sync_export(src, "audit", 0, u_bundle, &st) == VIREO_OK);
+    assert(st.is_signed == 0 && st.sign_key_id == 0u);
+    assert(vireo_sync_export_signed(src, "audit", 0, s_bundle, &skey, &st) == VIREO_OK);
+    assert(st.exported == 4 && st.is_signed == 1 && st.sign_key_id == 55u);
+    assert(vireo_close(src) == VIREO_OK);
+
+    /* Strict verification rules: no unsigned downgrade, no missing/wrong key bypass. */
+    assert(vireo_sync_verify_signed(s_bundle, &skey, &st) == VIREO_OK);
+    assert(st.is_signed == 1 && st.sign_key_id == 55u && st.exported == 4);
+    assert(vireo_sync_verify(s_bundle, &st) == VIREO_ERR_AUTH_FAILED);
+    assert(vireo_sync_verify_signed(u_bundle, &skey, &st) == VIREO_ERR_AUTH_FAILED);
+
+    vireo_key_t wrong_id = skey;
+    wrong_id.key_id = 56u;
+    assert(vireo_sync_verify_signed(s_bundle, &wrong_id, &st) == VIREO_ERR_AUTH_FAILED);
+
+    vireo_key_t wrong_bytes = skey;
+    wrong_bytes.bytes[0] ^= 0x01u;
+    assert(vireo_sync_verify_signed(s_bundle, &wrong_bytes, &st) == VIREO_ERR_AUTH_FAILED);
+
+    /* Import signed bundle idempotently. */
+    vireo_db *dst = NULL;
+    assert(vireo_open(dst_dir, &cfg, &dst) == VIREO_OK);
+    assert(vireo_sync_import_signed(dst, s_bundle, &skey, &st) == VIREO_OK);
+    assert(st.imported == 4 && st.skipped_dup == 0 && st.is_signed == 1 && st.sign_key_id == 55u);
+    assert(vireo_sync_import_signed(dst, s_bundle, &skey, &st) == VIREO_OK);
+    assert(st.imported == 0 && st.skipped_dup == 4);
+    assert(vireo_close(dst) == VIREO_OK);
+
+    /* Tamper with payload byte inside signed bundle -> rejected with AUTH_FAILED. */
+    FILE *fp = fopen(s_bundle, "r+b");
+    assert(fp != NULL);
+    fseek(fp, 72, SEEK_SET);
+    int ch = fgetc(fp);
+    fseek(fp, 72, SEEK_SET);
+    fputc(ch ^ 0x40, fp);
+    fclose(fp);
+    assert(vireo_sync_verify_signed(s_bundle, &skey, &st) == VIREO_ERR_AUTH_FAILED);
+
+    /* Backup-safe migration: refuse nested backup dir, succeed on v1 DB, refuse future v99. */
+    vireo_upgrade_report_t rep;
+    char nested_bak[256];
+    snprintf(nested_bak, sizeof(nested_bak), "%s/nested_bak", src_dir);
+    assert(vireo_migrate_db(src_dir, nested_bak, &rep) == VIREO_ERR_INVALID_ARG);
+    assert(vireo_migrate_db(src_dir, mig_bak, &rep) == VIREO_OK);
+    assert(rep.compatible == 1 && rep.db_format_version == VIREO_FORMAT_VERSION);
+    char bak_meta[256];
+    snprintf(bak_meta, sizeof(bak_meta), "%s/meta.json", mig_bak);
+    assert(access(bak_meta, F_OK) == 0);
+
+    vireo_db_meta_t future_meta;
+    int used_bak = 0;
+    assert(vireo_meta_load(src_dir, &future_meta, &used_bak) == VIREO_OK);
+    future_meta.format_version = 99u;
+    assert(vireo_meta_save(src_dir, &future_meta, 0600u, 0) == VIREO_OK);
+    assert(vireo_migrate_db(src_dir, mig_bak, &rep) == VIREO_ERR_VERSION_MISMATCH);
+    assert(rep.db_format_version == 99u);
+
+    /* Crafted stored .vza archive with mismatched orig_len != comp_len must fail safely. */
+    uint8_t fake_arch[64 + 8];
+    memset(fake_arch, 0, sizeof(fake_arch));
+    vireo_put_u32(fake_arch + 0, 0x415A5256u);  /* "VRZA" LE */
+    vireo_put_u32(fake_arch + 4, 1u);           /* format version 1 */
+    vireo_put_u32(fake_arch + 8, 1u);           /* flags = stored/uncompressed */
+    vireo_put_u64(fake_arch + 16, 128u);        /* orig_len (lied: larger than comp_len) */
+    vireo_put_u64(fake_arch + 24, 8u);          /* comp_len */
+    uint32_t body_crc = vireo_crc32(fake_arch + 64, 8u);
+    vireo_put_u32(fake_arch + 32, body_crc);
+    vireo_put_u32(fake_arch + 36, body_crc);
+    vireo_put_u32(fake_arch + 60, vireo_crc32(fake_arch, 60u));
+    FILE *afp = fopen(bad_vza, "wb");
+    assert(afp != NULL);
+    assert(fwrite(fake_arch, 1, sizeof(fake_arch), afp) == sizeof(fake_arch));
+    fclose(afp);
+    assert(vireo_archive_decompress_file(bad_vza, bad_out, 0600u) == VIREO_ERR_ARCHIVE);
+
+    rm_tree(src_dir);
+    rm_tree(dst_dir);
+    rm_tree(mig_bak);
+    unlink(u_bundle);
+    unlink(s_bundle);
+    unlink(bad_vza);
+    unlink(bad_out);
+    printf("[PASS] Signed VireoSync v2, backup-safe migrate_db, and crafted stored .vza rejection\n");
+}
+
 int main(void) {
     test_version_and_errors();
     test_vireo_guard_aead();
@@ -585,6 +716,7 @@ int main(void) {
     test_rotate_key();
     test_salvage_and_concurrent_archive_query();
     test_vireo_sync_and_upgrade();
+    test_signed_sync_migrate_and_archive_guard();
     test_vireo_ipc_uds();
     printf("ALL STAGE 5 TESTS PASSED\n");
     return 0;

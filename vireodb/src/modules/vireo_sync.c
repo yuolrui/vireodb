@@ -2,6 +2,7 @@
 
 #include "vireo_db.h"
 #include "vireo_crc.h"
+#include "vireo_crypto.h"
 #include "vireo_os.h"
 #include "vireo_record.h"
 
@@ -24,17 +25,22 @@
  *     32..39 payload_len (uint64 LE)
  *     40..47 created_ts_ms (int64 LE)
  *     48..51 header_crc32 (uint32 LE over bytes 0..47)
- *     52..63 reserved (0)
+ *     52..55 flags (uint32 LE; 0 for v1 unsigned, 1 for v2 HMAC-signed)
+ *     56..59 sign_key_id (uint32 LE; 0 for v1 unsigned)
+ *     60..63 reserved (0)
  *   Payload (payload_len bytes):
  *     Repeated: rec_len (uint32 LE) | encoded_record[rec_len] | rec_crc32 (uint32 LE)
  *   Trailer (32B):
- *     SHA-256 digest over Header[0..63] + Payload[0..payload_len-1]
+ *     v1: SHA-256 digest over Header[0..63] + Payload[0..payload_len-1]
+ *     v2: HMAC-SHA256(sign_key, Header[0..63] + Payload[0..payload_len-1])
  */
-#define VIREO_SYNC_MAGIC     0x4E595356u
-#define VIREO_SYNC_VERSION   1u
-#define VIREO_SYNC_HDR_SIZE  64u
-#define VIREO_SYNC_TRL_SIZE  32u
-#define VIREO_SYNC_MAX_REC   (1024u * 1024u)
+#define VIREO_SYNC_MAGIC          0x4E595356u
+#define VIREO_SYNC_VERSION_V1     1u
+#define VIREO_SYNC_VERSION_V2     2u
+#define VIREO_SYNC_FLAG_SIGNED    1u
+#define VIREO_SYNC_HDR_SIZE       64u
+#define VIREO_SYNC_TRL_SIZE       32u
+#define VIREO_SYNC_MAX_REC        (1024u * 1024u)
 
 typedef struct vireo_u64_set {
     uint64_t *keys;
@@ -129,10 +135,11 @@ static void encode_sync_header(uint8_t hdr[VIREO_SYNC_HDR_SIZE],
                                uint64_t min_seq,
                                uint64_t max_seq,
                                uint64_t payload_len,
-                               int64_t created_ts_ms) {
+                               int64_t created_ts_ms,
+                               const vireo_key_t *sign_key) {
     memset(hdr, 0, VIREO_SYNC_HDR_SIZE);
     vireo_put_u32(hdr + 0, VIREO_SYNC_MAGIC);
-    vireo_put_u32(hdr + 4, VIREO_SYNC_VERSION);
+    vireo_put_u32(hdr + 4, sign_key ? VIREO_SYNC_VERSION_V2 : VIREO_SYNC_VERSION_V1);
     vireo_put_u64(hdr + 8, record_count);
     vireo_put_u64(hdr + 16, min_seq);
     vireo_put_u64(hdr + 24, max_seq);
@@ -140,21 +147,43 @@ static void encode_sync_header(uint8_t hdr[VIREO_SYNC_HDR_SIZE],
     vireo_put_u64(hdr + 40, (uint64_t)created_ts_ms);
     uint32_t hcrc = vireo_crc32(hdr, 48u);
     vireo_put_u32(hdr + 48, hcrc);
+    if (sign_key) {
+        vireo_put_u32(hdr + 52, VIREO_SYNC_FLAG_SIGNED);
+        vireo_put_u32(hdr + 56, sign_key->key_id);
+    }
 }
 
 static int parse_sync_header(const uint8_t hdr[VIREO_SYNC_HDR_SIZE],
                              uint64_t *out_count,
                              uint64_t *out_min_seq,
                              uint64_t *out_max_seq,
-                             uint64_t *out_payload_len) {
+                             uint64_t *out_payload_len,
+                             int *out_is_signed,
+                             uint32_t *out_sign_key_id) {
     if (vireo_get_u32(hdr + 0) != VIREO_SYNC_MAGIC) return VIREO_ERR_CORRUPT;
-    if (vireo_get_u32(hdr + 4) != VIREO_SYNC_VERSION) return VIREO_ERR_VERSION_MISMATCH;
+    uint32_t ver = vireo_get_u32(hdr + 4);
+    if (ver != VIREO_SYNC_VERSION_V1 && ver != VIREO_SYNC_VERSION_V2) {
+        return VIREO_ERR_VERSION_MISMATCH;
+    }
     uint32_t expect_crc = vireo_get_u32(hdr + 48);
     if (vireo_crc32(hdr, 48u) != expect_crc) return VIREO_ERR_CHECKSUM;
+    uint32_t flags = vireo_get_u32(hdr + 52);
+    uint32_t key_id = vireo_get_u32(hdr + 56);
+    int is_signed = 0;
+    if (ver == VIREO_SYNC_VERSION_V2) {
+        if ((flags & VIREO_SYNC_FLAG_SIGNED) == 0u || (flags & ~VIREO_SYNC_FLAG_SIGNED) != 0u) {
+            return VIREO_ERR_CORRUPT;
+        }
+        is_signed = 1;
+    } else if (flags != 0u) {
+        return VIREO_ERR_CORRUPT;
+    }
     *out_count = vireo_get_u64(hdr + 8);
     *out_min_seq = vireo_get_u64(hdr + 16);
     *out_max_seq = vireo_get_u64(hdr + 24);
     *out_payload_len = vireo_get_u64(hdr + 32);
+    if (out_is_signed) *out_is_signed = is_signed;
+    if (out_sign_key_id) *out_sign_key_id = is_signed ? key_id : 0u;
     return VIREO_OK;
 }
 
@@ -182,11 +211,12 @@ static int load_existing_dedup_keys(vireo_db *db, vireo_u64_set_t *keys) {
     return err;
 }
 
-int vireo_sync_export(vireo_db *db,
-                      const char *category,
-                      uint64_t since_seq,
-                      const char *bundle_path,
-                      vireo_sync_stats_t *stats) {
+static int sync_export_internal(vireo_db *db,
+                                const char *category,
+                                uint64_t since_seq,
+                                const char *bundle_path,
+                                const vireo_key_t *sign_key,
+                                vireo_sync_stats_t *stats) {
     if (!db || !bundle_path) return VIREO_ERR_INVALID_ARG;
     if (!vireo_os_path_is_safe(bundle_path)) return VIREO_ERR_INVALID_ARG;
     if (stats) memset(stats, 0, sizeof(*stats));
@@ -273,7 +303,7 @@ int vireo_sync_export(vireo_db *db,
         return err;
     }
 
-    encode_sync_header(hdr, exported, min_seq, max_seq, payload_len, vireo_os_now_utc_ms());
+    encode_sync_header(hdr, exported, min_seq, max_seq, payload_len, vireo_os_now_utc_ms(), sign_key);
     err = vireo_os_pwrite_all(fd, hdr, sizeof(hdr), 0);
     if (err == VIREO_OK) err = vireo_os_fsync(fd);
     vireo_os_close(fd);
@@ -282,7 +312,7 @@ int vireo_sync_export(vireo_db *db,
         return err;
     }
 
-    /* Compute SHA-256 over final header + payload and append trailer. */
+    /* Compute SHA-256 (v1) or HMAC-SHA256 (v2) over final header + payload and append trailer. */
     int rfd = open(tmp_path, O_RDWR | O_CLOEXEC);
     if (rfd < 0) {
         err = vireo_os_errno_to_vireo(errno);
@@ -291,7 +321,12 @@ int vireo_sync_export(vireo_db *db,
     }
 
     vireo_sha256_ctx_t sctx;
-    vireo_sha256_init(&sctx);
+    vireo_hmac_sha256_ctx_t hctx;
+    if (sign_key) {
+        vireo_hmac_sha256_init(&hctx, sign_key->bytes, sizeof(sign_key->bytes));
+    } else {
+        vireo_sha256_init(&sctx);
+    }
     uint8_t buf[8192];
     uint64_t off = 0;
     uint64_t total_body = VIREO_SYNC_HDR_SIZE + payload_len;
@@ -304,15 +339,23 @@ int vireo_sync_export(vireo_db *db,
             if (err == VIREO_OK) err = VIREO_ERR_IO;
             break;
         }
-        vireo_sha256_update(&sctx, buf, got);
+        if (sign_key) {
+            vireo_hmac_sha256_update(&hctx, buf, got);
+        } else {
+            vireo_sha256_update(&sctx, buf, got);
+        }
         off += got;
     }
 
     uint8_t digest[VIREO_SYNC_TRL_SIZE];
+    if (sign_key) {
+        vireo_hmac_sha256_final(&hctx, digest);
+    }
     if (err == VIREO_OK) {
-        vireo_sha256_final(&sctx, digest);
+        if (!sign_key) vireo_sha256_final(&sctx, digest);
         err = vireo_os_pwrite_all(rfd, digest, sizeof(digest), total_body);
     }
+    vireo_guard_zeroize(digest, sizeof(digest));
     if (err == VIREO_OK) err = vireo_os_fsync(rfd);
     vireo_os_close(rfd);
     if (err != VIREO_OK) {
@@ -344,15 +387,38 @@ int vireo_sync_export(vireo_db *db,
         stats->exported = exported;
         stats->max_seq = max_seq;
         stats->bundle_bytes = total_body + VIREO_SYNC_TRL_SIZE;
+        stats->is_signed = sign_key ? 1 : 0;
+        stats->sign_key_id = sign_key ? sign_key->key_id : 0u;
     }
     return VIREO_OK;
 }
 
+int vireo_sync_export(vireo_db *db,
+                      const char *category,
+                      uint64_t since_seq,
+                      const char *bundle_path,
+                      vireo_sync_stats_t *stats) {
+    return sync_export_internal(db, category, since_seq, bundle_path, NULL, stats);
+}
+
+int vireo_sync_export_signed(vireo_db *db,
+                             const char *category,
+                             uint64_t since_seq,
+                             const char *bundle_path,
+                             const vireo_key_t *sign_key,
+                             vireo_sync_stats_t *stats) {
+    if (!sign_key) return VIREO_ERR_INVALID_ARG;
+    return sync_export_internal(db, category, since_seq, bundle_path, sign_key, stats);
+}
+
 static int verify_bundle_fd(int fd,
                             uint64_t file_size,
+                            const vireo_key_t *sign_key,
                             uint64_t *out_count,
                             uint64_t *out_max_seq,
-                            uint64_t *out_payload_len) {
+                            uint64_t *out_payload_len,
+                            int *out_is_signed,
+                            uint32_t *out_sign_key_id) {
     if (file_size < VIREO_SYNC_HDR_SIZE + VIREO_SYNC_TRL_SIZE) {
         return VIREO_ERR_CORRUPT;
     }
@@ -363,16 +429,31 @@ static int verify_bundle_fd(int fd,
     if (err != VIREO_OK || got != sizeof(hdr)) return VIREO_ERR_CORRUPT;
 
     uint64_t count = 0, min_seq = 0, max_seq = 0, payload_len = 0;
-    err = parse_sync_header(hdr, &count, &min_seq, &max_seq, &payload_len);
+    int is_signed = 0;
+    uint32_t bundle_key_id = 0;
+    err = parse_sync_header(hdr, &count, &min_seq, &max_seq, &payload_len,
+                            &is_signed, &bundle_key_id);
     if (err != VIREO_OK) return err;
     (void)min_seq;
+
+    /* Enforce strict signature policy: no silent downgrade or missing-key bypass. */
+    if (is_signed) {
+        if (!sign_key || sign_key->key_id != bundle_key_id) return VIREO_ERR_AUTH_FAILED;
+    } else if (sign_key != NULL) {
+        return VIREO_ERR_AUTH_FAILED;
+    }
 
     if (payload_len != file_size - VIREO_SYNC_HDR_SIZE - VIREO_SYNC_TRL_SIZE) {
         return VIREO_ERR_CORRUPT;
     }
 
     vireo_sha256_ctx_t sctx;
-    vireo_sha256_init(&sctx);
+    vireo_hmac_sha256_ctx_t hctx;
+    if (is_signed) {
+        vireo_hmac_sha256_init(&hctx, sign_key->bytes, sizeof(sign_key->bytes));
+    } else {
+        vireo_sha256_init(&sctx);
+    }
     uint8_t buf[8192];
     uint64_t total_body = VIREO_SYNC_HDR_SIZE + payload_len;
     uint64_t off = 0;
@@ -380,17 +461,35 @@ static int verify_bundle_fd(int fd,
         size_t want = sizeof(buf);
         if (total_body - off < want) want = (size_t)(total_body - off);
         err = vireo_os_pread_exact(fd, buf, want, off, &got);
-        if (err != VIREO_OK || got == 0) return VIREO_ERR_CORRUPT;
-        vireo_sha256_update(&sctx, buf, got);
+        if (err != VIREO_OK || got == 0) {
+            if (is_signed) vireo_guard_zeroize(&hctx, sizeof(hctx));
+            return VIREO_ERR_CORRUPT;
+        }
+        if (is_signed) {
+            vireo_hmac_sha256_update(&hctx, buf, got);
+        } else {
+            vireo_sha256_update(&sctx, buf, got);
+        }
         off += got;
     }
 
     uint8_t expect_digest[VIREO_SYNC_TRL_SIZE];
     uint8_t actual_digest[VIREO_SYNC_TRL_SIZE];
-    vireo_sha256_final(&sctx, actual_digest);
+    if (is_signed) {
+        vireo_hmac_sha256_final(&hctx, actual_digest);
+    } else {
+        vireo_sha256_final(&sctx, actual_digest);
+    }
     err = vireo_os_pread_exact(fd, expect_digest, sizeof(expect_digest), total_body, &got);
-    if (err != VIREO_OK || got != sizeof(expect_digest)) return VIREO_ERR_CORRUPT;
-    if (memcmp(actual_digest, expect_digest, VIREO_SYNC_TRL_SIZE) != 0) {
+    if (err != VIREO_OK || got != sizeof(expect_digest)) {
+        vireo_guard_zeroize(actual_digest, sizeof(actual_digest));
+        return VIREO_ERR_CORRUPT;
+    }
+    if (is_signed) {
+        int bad = vireo_crypto_ct_equal(actual_digest, expect_digest, VIREO_SYNC_TRL_SIZE);
+        vireo_guard_zeroize(actual_digest, sizeof(actual_digest));
+        if (bad != 0) return VIREO_ERR_AUTH_FAILED;
+    } else if (memcmp(actual_digest, expect_digest, VIREO_SYNC_TRL_SIZE) != 0) {
         return VIREO_ERR_CHECKSUM;
     }
 
@@ -431,10 +530,14 @@ static int verify_bundle_fd(int fd,
     if (out_count) *out_count = count;
     if (out_max_seq) *out_max_seq = max_seq;
     if (out_payload_len) *out_payload_len = payload_len;
+    if (out_is_signed) *out_is_signed = is_signed;
+    if (out_sign_key_id) *out_sign_key_id = bundle_key_id;
     return VIREO_OK;
 }
 
-int vireo_sync_verify(const char *bundle_path, vireo_sync_stats_t *stats) {
+static int sync_verify_internal(const char *bundle_path,
+                                const vireo_key_t *sign_key,
+                                vireo_sync_stats_t *stats) {
     if (!bundle_path || !vireo_os_path_is_safe(bundle_path)) return VIREO_ERR_INVALID_ARG;
     if (stats) memset(stats, 0, sizeof(*stats));
 
@@ -447,7 +550,10 @@ int vireo_sync_verify(const char *bundle_path, vireo_sync_stats_t *stats) {
     if (err != VIREO_OK) return err;
 
     uint64_t count = 0, max_seq = 0, payload_len = 0;
-    err = verify_bundle_fd(fd, fsize, &count, &max_seq, &payload_len);
+    int is_signed = 0;
+    uint32_t sign_key_id = 0;
+    err = verify_bundle_fd(fd, fsize, sign_key, &count, &max_seq, &payload_len,
+                           &is_signed, &sign_key_id);
     vireo_os_close(fd);
     if (err != VIREO_OK) return err;
 
@@ -455,13 +561,27 @@ int vireo_sync_verify(const char *bundle_path, vireo_sync_stats_t *stats) {
         stats->exported = count;
         stats->max_seq = max_seq;
         stats->bundle_bytes = fsize;
+        stats->is_signed = is_signed;
+        stats->sign_key_id = sign_key_id;
     }
     return VIREO_OK;
 }
 
-int vireo_sync_import(vireo_db *db,
-                      const char *bundle_path,
-                      vireo_sync_stats_t *stats) {
+int vireo_sync_verify(const char *bundle_path, vireo_sync_stats_t *stats) {
+    return sync_verify_internal(bundle_path, NULL, stats);
+}
+
+int vireo_sync_verify_signed(const char *bundle_path,
+                             const vireo_key_t *sign_key,
+                             vireo_sync_stats_t *stats) {
+    if (!sign_key) return VIREO_ERR_INVALID_ARG;
+    return sync_verify_internal(bundle_path, sign_key, stats);
+}
+
+static int sync_import_internal(vireo_db *db,
+                                const char *bundle_path,
+                                const vireo_key_t *sign_key,
+                                vireo_sync_stats_t *stats) {
     if (!db || !bundle_path || !vireo_os_path_is_safe(bundle_path)) {
         return VIREO_ERR_INVALID_ARG;
     }
@@ -476,7 +596,10 @@ int vireo_sync_import(vireo_db *db,
     if (err != VIREO_OK) return err;
 
     uint64_t count = 0, max_seq = 0, payload_len = 0;
-    err = verify_bundle_fd(fd, fsize, &count, &max_seq, &payload_len);
+    int is_signed = 0;
+    uint32_t sign_key_id = 0;
+    err = verify_bundle_fd(fd, fsize, sign_key, &count, &max_seq, &payload_len,
+                           &is_signed, &sign_key_id);
     if (err != VIREO_OK) {
         vireo_os_close(fd);
         return err;
@@ -563,7 +686,23 @@ int vireo_sync_import(vireo_db *db,
         stats->failed = failed;
         stats->max_seq = max_seq;
         stats->bundle_bytes = fsize;
+        stats->is_signed = is_signed;
+        stats->sign_key_id = sign_key_id;
     }
     if (err != VIREO_OK) return err;
     return failed > 0 ? VIREO_ERR_PARTIAL_FAILURE : VIREO_OK;
+}
+
+int vireo_sync_import(vireo_db *db,
+                      const char *bundle_path,
+                      vireo_sync_stats_t *stats) {
+    return sync_import_internal(db, bundle_path, NULL, stats);
+}
+
+int vireo_sync_import_signed(vireo_db *db,
+                             const char *bundle_path,
+                             const vireo_key_t *sign_key,
+                             vireo_sync_stats_t *stats) {
+    if (!sign_key) return VIREO_ERR_INVALID_ARG;
+    return sync_import_internal(db, bundle_path, sign_key, stats);
 }

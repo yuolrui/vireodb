@@ -354,15 +354,17 @@ int vireo_part_scan_and_index(const char *vdb_path,
         if (err != VIREO_OK) {
             corrupt_blocks++;
             /* If more bytes follow, skip this corrupt block if plausible, else stop */
-            uint64_t next_off = off + VIREO_BLK_HDR_SIZE + bh.block_len;
-            if (next_off + 4u <= file_sz) {
-                uint8_t nmag[4];
-                size_t ng = 0;
-                if (vireo_os_pread_exact(fd, nmag, 4, next_off, &ng) == VIREO_OK && ng == 4 &&
-                    (vireo_get_u32(nmag) == VIREO_BLK_MAGIC || vireo_get_u32(nmag) == VIREO_FTR_MAGIC)) {
-                    off = next_off;
-                    valid_end = next_off;
-                    continue;
+            if (bh.block_len <= file_sz - off - VIREO_BLK_HDR_SIZE) {
+                uint64_t next_off = off + VIREO_BLK_HDR_SIZE + bh.block_len;
+                if (file_sz - next_off >= 4u) {
+                    uint8_t nmag[4];
+                    size_t ng = 0;
+                    if (vireo_os_pread_exact(fd, nmag, 4, next_off, &ng) == VIREO_OK && ng == 4 &&
+                        (vireo_get_u32(nmag) == VIREO_BLK_MAGIC || vireo_get_u32(nmag) == VIREO_FTR_MAGIC)) {
+                        off = next_off;
+                        valid_end = next_off;
+                        continue;
+                    }
                 }
             }
             break;
@@ -501,9 +503,11 @@ int vireo_part_reencrypt_file(const char *src_vdb,
             break;
         }
 
+        if (file_sz - off < VIREO_BLK_HDR_SIZE) { err = VIREO_ERR_CORRUPT; goto fail; }
         vireo_block_hdr_t bh;
         err = vireo_part_read_block_hdr(src_fd, off, &bh);
         if (err != VIREO_OK) goto fail;
+        if (file_sz - off - VIREO_BLK_HDR_SIZE < bh.block_len) { err = VIREO_ERR_CORRUPT; goto fail; }
 
         uint8_t *plain = NULL;
         size_t plain_len = 0;

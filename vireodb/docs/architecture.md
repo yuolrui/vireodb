@@ -146,11 +146,13 @@ CREATING -> ACTIVE -> SEALING -> SEALED -> ARCHIVING -> ARCHIVED
 
 ### VireoSync（离线增量包）
 
-- `.vsync` 导出/校验/幂等导入；导出前自动刷盘，记录准确的 `min_seq`/`max_seq` 包头；导入基于 `idempotency_key` 与去重集合防重，导入后自动刷盘。
+- `.vsync` v1（SHA-256 校验）与 v2（`--sign-key-file`/`--sign-key-id` 流式 **HMAC-SHA256** 防篡改签名，恒定时间比对并禁止静默降级）。
+- 导出前自动刷盘，记录准确的 `min_seq`/`max_seq` 与签名元信息；导入基于 `idempotency_key` 与去重集合防重，导入后自动刷盘。
 
-### VireoUpgrade（升级与元数据快照）
+### VireoUpgrade（升级、迁移与元数据快照）
 
 - `vireo_check_upgrade()` 评估格式版本兼容与是否需要迁移；`vireo_backup_metadata()` 生成一致性元数据原子快照。
+- `vireo_migrate_db()` 在排他锁保护下拒绝未来不兼容版本与嵌套备份路径，先原子备份 `meta.json` 与 `manifest/` 再执行格式规范化/升级，失败自动回滚。
 
 ### VireoIPC（本机受控 IPC）
 
@@ -159,7 +161,7 @@ CREATING -> ACTIVE -> SEALING -> SEALED -> ARCHIVING -> ARCHIVED
 
 ### CLI 工具：`vireoctl`
 
-- 支持 `version`、`info`、`stats`、`health`、`partitions`、`recent`、`verify`、`rebuild-index`、`salvage`、`backup`、`backup-meta`、`maint`、`sync-export`、`sync-verify`、`sync-import`、`rotate-key`。
+- 支持 `version`、`info`、`stats`、`health`、`partitions`、`recent`、`export`（支持 `--redact`）、`verify`、`verify-backup`、`rebuild-index`、`salvage`、`backup`、`backup-meta`、`migrate`、`maint`、`sync-export`、`sync-verify`、`sync-import`（支持 `--sign-key-file`/`--sign-key-id`）、`rotate-key`。
 - 加密库支持 `--key-file`/`--key-id`（及 `rotate-key` 的 `--new-key-file`/`--new-key-id`），兼容 32 字节原始密钥或 64 位十六进制文本，退出前统一调用 `vireo_guard_zeroize()` 擦除内存。
 
 ## 6. 内存预算、并发锁与快照隔离

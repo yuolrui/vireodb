@@ -2,6 +2,7 @@
 #define VIREO_CRYPTO_H
 
 #include "vireodb.h"
+#include "vireo_crc.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -27,7 +28,16 @@ void vireo_chacha20_xor(const uint8_t key[32],
                         uint8_t *out,
                         size_t len);
 
-/* Pure C11 RFC 2104 HMAC-SHA256. */
+/* Pure C11 RFC 2104 HMAC-SHA256 (one-shot and streaming). */
+typedef struct vireo_hmac_sha256_ctx {
+    vireo_sha256_ctx_t inner;
+    uint8_t            opad[64];
+} vireo_hmac_sha256_ctx_t;
+
+void vireo_hmac_sha256_init(vireo_hmac_sha256_ctx_t *ctx, const uint8_t *key, size_t key_len);
+void vireo_hmac_sha256_update(vireo_hmac_sha256_ctx_t *ctx, const uint8_t *data, size_t len);
+void vireo_hmac_sha256_final(vireo_hmac_sha256_ctx_t *ctx, uint8_t out[32]);
+
 void vireo_hmac_sha256(const uint8_t *key,
                        size_t key_len,
                        const uint8_t *data,

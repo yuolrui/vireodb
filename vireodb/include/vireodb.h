@@ -616,6 +616,8 @@ typedef struct vireo_sync_stats {
     uint64_t failed;
     uint64_t max_seq;
     uint64_t bundle_bytes;
+    int      is_signed;
+    uint32_t sign_key_id;
 } vireo_sync_stats_t;
 
 /** Export records with seq > since_seq into a CRC32/SHA-256 verified .vsync bundle. */
@@ -625,13 +627,32 @@ int vireo_sync_export(vireo_db *db,
                       const char *bundle_path,
                       vireo_sync_stats_t *stats);
 
+/** Export records with seq > since_seq into an HMAC-SHA256 signed .vsync v2 bundle. */
+int vireo_sync_export_signed(vireo_db *db,
+                             const char *category,
+                             uint64_t since_seq,
+                             const char *bundle_path,
+                             const vireo_key_t *sign_key,
+                             vireo_sync_stats_t *stats);
+
 /** Idempotently import records from a .vsync bundle (deduplicated by idempotency_key/seq). */
 int vireo_sync_import(vireo_db *db,
                       const char *bundle_path,
                       vireo_sync_stats_t *stats);
 
+/** Verify HMAC-SHA256 signature (rejects unsigned downgrade) and idempotently import a signed .vsync bundle. */
+int vireo_sync_import_signed(vireo_db *db,
+                             const char *bundle_path,
+                             const vireo_key_t *sign_key,
+                             vireo_sync_stats_t *stats);
+
 /** Validate a .vsync bundle header, SHA-256 digest, and record CRC32 without importing. */
 int vireo_sync_verify(const char *bundle_path, vireo_sync_stats_t *stats);
+
+/** Validate a signed .vsync v2 bundle header, HMAC-SHA256 tag, and record CRC32 without importing. */
+int vireo_sync_verify_signed(const char *bundle_path,
+                             const vireo_key_t *sign_key,
+                             vireo_sync_stats_t *stats);
 
 /* ---------------- Stage 5: Upgrade & Migration Safety ---------------- */
 
@@ -653,6 +674,15 @@ int vireo_check_upgrade(const char *db_path, vireo_upgrade_report_t *report);
 
 /** Atomically snapshot meta.json and manifest/ into dest_dir before any upgrade or migration. */
 int vireo_backup_metadata(vireo_db *db, const char *dest_dir);
+
+/**
+ * Safely migrate/normalize an offline DB directory metadata after snapshotting
+ * metadata into backup_dir. Refuses future/incompatible format versions and
+ * rolls back meta.json from backup_dir on write failure.
+ */
+int vireo_migrate_db(const char *db_path,
+                     const char *backup_dir,
+                     vireo_upgrade_report_t *report);
 
 /* ---------------- Stage 5: Local Controlled UDS IPC ---------------- */
 
