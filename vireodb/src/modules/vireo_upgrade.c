@@ -89,8 +89,25 @@ static int copy_file_atomic(const char *src, const char *dst, uint32_t mode) {
     return VIREO_OK;
 }
 
+static int path_is_same_or_nested(const char *parent, const char *child) {
+    char *rp = realpath(parent, NULL);
+    const char *p = rp ? rp : parent;
+    size_t plen = strlen(p);
+    while (plen > 1 && p[plen - 1] == '/') plen--;
+
+    char *rc = realpath(child, NULL);
+    const char *c = rc ? rc : child;
+    int nested = (strncmp(c, p, plen) == 0 && (c[plen] == '\0' || c[plen] == '/'));
+    free(rp);
+    free(rc);
+    return nested;
+}
+
 int vireo_backup_metadata(vireo_db *db, const char *dest_dir) {
     if (!db || !dest_dir || !vireo_os_path_is_safe(dest_dir)) {
+        return VIREO_ERR_INVALID_ARG;
+    }
+    if (path_is_same_or_nested(db->root_dir, dest_dir)) {
         return VIREO_ERR_INVALID_ARG;
     }
 
@@ -150,22 +167,9 @@ int vireo_backup_metadata(vireo_db *db, const char *dest_dir) {
         (void)vireo_os_fsync_dir(parts_dir);
         (void)vireo_os_fsync_dir(manifest_dir);
         (void)vireo_os_fsync_dir(dest_dir);
+        vireo_log_emit(&db->logger, VIREO_LOG_INFO, "metadata backup completed to %s", dest_dir);
     }
     return err;
-}
-
-static int path_is_same_or_nested(const char *parent, const char *child) {
-    char *rp = realpath(parent, NULL);
-    const char *p = rp ? rp : parent;
-    size_t plen = strlen(p);
-    while (plen > 1 && p[plen - 1] == '/') plen--;
-
-    char *rc = realpath(child, NULL);
-    const char *c = rc ? rc : child;
-    int nested = (strncmp(c, p, plen) == 0 && (c[plen] == '\0' || c[plen] == '/'));
-    free(rp);
-    free(rc);
-    return nested;
 }
 
 static int snapshot_offline_metadata(const char *db_path, const char *backup_dir, uint32_t dir_mode, uint32_t file_mode) {

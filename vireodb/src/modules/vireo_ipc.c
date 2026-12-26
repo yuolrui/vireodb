@@ -170,6 +170,7 @@ static void handle_client(vireo_ipc_server *srv, int cfd) {
         struct ucred cred;
         socklen_t clen = sizeof(cred);
         if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 ||
+            clen != sizeof(cred) ||
             (uint32_t)cred.uid != srv->cfg.allowed_uid) {
             (void)send_status_reply(cfd, IPC_OP_PING, VIREO_ERR_PERMISSION, NULL, 0);
             return;
@@ -363,6 +364,7 @@ int vireo_ipc_server_start(vireo_db *db,
     if (cfg) srv->cfg = *cfg;
     if (srv->cfg.socket_mode == 0) srv->cfg.socket_mode = 0600u;
     if (srv->cfg.max_clients == 0) srv->cfg.max_clients = 8u;
+    if (srv->cfg.max_clients > 64u) srv->cfg.max_clients = 64u;
     if (srv->cfg.max_msg_bytes == 0) srv->cfg.max_msg_bytes = 65536u;
     if (srv->cfg.max_msg_bytes > VIREO_IPC_MAX_MSG_LEN) {
         srv->cfg.max_msg_bytes = VIREO_IPC_MAX_MSG_LEN;
@@ -448,6 +450,7 @@ static int client_rpc(const char *socket_path,
                       uint8_t **out_extra,
                       uint32_t *out_extra_len) {
     if (!socket_path || !out_status) return VIREO_ERR_INVALID_ARG;
+    if (!vireo_os_path_is_safe(socket_path)) return VIREO_ERR_INVALID_ARG;
     if (out_extra) *out_extra = NULL;
     if (out_extra_len) *out_extra_len = 0;
 
@@ -597,6 +600,10 @@ int vireo_ipc_client_query_recent(const char *socket_path,
     }
 
     uint32_t count = vireo_get_u32(extra);
+    if (count > (extra_len - 4u) / 21u) {
+        free(extra);
+        return VIREO_ERR_CORRUPT;
+    }
     if (count > 0) {
         result->records = (vireo_record_t *)calloc(count, sizeof(vireo_record_t));
         if (!result->records) {

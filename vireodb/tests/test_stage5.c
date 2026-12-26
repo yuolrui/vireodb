@@ -5,12 +5,15 @@
 #include "vireo_crc.h"
 #include "vireo_manifest.h"
 #include "vireo_os.h"
+#include "vireo_wal.h"
 
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 static void rm_tree(const char *path) {
@@ -709,6 +712,147 @@ static void test_signed_sync_migrate_and_archive_guard(void) {
     printf("[PASS] Signed VireoSync v2, backup-safe migrate_db, and crafted stored .vza rejection\n");
 }
 
+typedef struct {
+    const char *sock_path;
+    int ready;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} mock_ipc_ctx_t;
+
+static void *mock_ipc_bad_count_server(void *arg) {
+    mock_ipc_ctx_t *ctx = (mock_ipc_ctx_t *)arg;
+    int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(lfd >= 0);
+    unlink(ctx->sock_path);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", ctx->sock_path);
+    assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    assert(listen(lfd, 1) == 0);
+    pthread_mutex_lock(&ctx->mu);
+    ctx->ready = 1;
+    pthread_cond_signal(&ctx->cv);
+    pthread_mutex_unlock(&ctx->mu);
+
+    int cfd = accept(lfd, NULL, NULL);
+    if (cfd >= 0) {
+        uint8_t req_hdr[16];
+        size_t got = 0;
+        while (got < sizeof(req_hdr)) {
+            ssize_t n = recv(cfd, req_hdr + got, sizeof(req_hdr) - got, 0);
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+        uint32_t rlen = got == 16 ? vireo_get_u32(req_hdr + 8) : 0;
+        uint8_t discard[64];
+        while (rlen > 0) {
+            size_t chunk = rlen < sizeof(discard) ? rlen : sizeof(discard);
+            ssize_t n = recv(cfd, discard, chunk, 0);
+            if (n <= 0) break;
+            rlen -= (uint32_t)n;
+        }
+        /* Reply with status=OK (0) and crafted count=0xFFFFFFFF */
+        uint8_t body[8];
+        vireo_put_u32(body + 0, 0u);
+        vireo_put_u32(body + 4, 0xFFFFFFFFu);
+        uint8_t hdr[16];
+        vireo_put_u32(hdr + 0, 0x43504956u);
+        vireo_put_u16(hdr + 4, 1u);
+        vireo_put_u16(hdr + 6, 3u);
+        vireo_put_u32(hdr + 8, (uint32_t)sizeof(body));
+        vireo_put_u32(hdr + 12, vireo_crc32(body, sizeof(body)));
+        ssize_t s1 = send(cfd, hdr, sizeof(hdr), MSG_NOSIGNAL);
+        ssize_t s2 = send(cfd, body, sizeof(body), MSG_NOSIGNAL);
+        (void)s1; (void)s2;
+        close(cfd);
+    }
+    close(lfd);
+    unlink(ctx->sock_path);
+    return NULL;
+}
+
+static void test_hardening_guards(void) {
+    /* 1. Archive header version bit-flip must return VIREO_ERR_CHECKSUM */
+    const char *bad_vza = "/tmp/vireo_s5_hdrflip.vza";
+    const char *bad_out = "/tmp/vireo_s5_hdrflip.vdb";
+    uint8_t arch[72];
+    memset(arch, 0, sizeof(arch));
+    vireo_put_u32(arch + 0, VIREO_ARCH_MAGIC);
+    vireo_put_u32(arch + 4, VIREO_ARCH_VERSION);
+    vireo_put_u32(arch + 16, 1u);
+    vireo_put_u64(arch + 24, 8u);
+    vireo_put_u64(arch + 32, 8u);
+    uint32_t bcrc = vireo_crc32(arch + 64, 8u);
+    vireo_put_u32(arch + 20, bcrc);
+    vireo_put_u32(arch + 56, bcrc);
+    /* Corrupt version byte after computing CRC -> checksum error */
+    vireo_put_u32(arch + 60, vireo_crc32(arch, 60u));
+    arch[4] ^= 0x40u;
+    FILE *fp = fopen(bad_vza, "wb");
+    assert(fp != NULL);
+    assert(fwrite(arch, 1, sizeof(arch), fp) == sizeof(arch));
+    fclose(fp);
+    assert(vireo_archive_decompress_file(bad_vza, bad_out, 0600u) == VIREO_ERR_CHECKSUM);
+    unlink(bad_vza);
+    unlink(bad_out);
+
+    /* 2. WAL recovery must ignore stray wal-0001.log.tmp files */
+    const char *wdir = "/tmp/vireo_s5_wal_tmp";
+    rm_tree(wdir);
+    assert(vireo_os_mkdir_p("/tmp/vireo_s5_wal_tmp/wal", 0700u) == VIREO_OK);
+    const char *stray = "/tmp/vireo_s5_wal_tmp/wal/wal-0001.log.tmp";
+    fp = fopen(stray, "wb");
+    assert(fp != NULL);
+    assert(fwrite("NOT_A_WAL_SEG", 1, 13, fp) == 13);
+    fclose(fp);
+    vireo_wal_record_t *wrecs = NULL;
+    size_t wcnt = 0;
+    uint64_t max_tx = 0, wal_corrupt = 0;
+    uint32_t max_seg = 0;
+    assert(vireo_wal_recover(wdir, 0, 1, NULL, &wrecs, &wcnt, &max_tx, &wal_corrupt, &max_seg) == VIREO_OK);
+    assert(wcnt == 0 && wal_corrupt == 0);
+    vireo_wal_free_records(wrecs, wcnt);
+    uint64_t stray_sz = 0;
+    assert(vireo_os_file_size(stray, &stray_sz) == VIREO_OK && stray_sz == 13u);
+    rm_tree(wdir);
+
+    /* 3. vireo_backup_metadata must reject nested path inside DB root */
+    const char *dbdir = "/tmp/vireo_s5_meta_nest";
+    const char *nested = "/tmp/vireo_s5_meta_nest/meta_bak_inside";
+    rm_tree(dbdir);
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    vireo_db *db = NULL;
+    assert(vireo_open(dbdir, &cfg, &db) == VIREO_OK);
+    assert(vireo_backup_metadata(db, nested) == VIREO_ERR_INVALID_ARG);
+    assert(vireo_backup_metadata(db, dbdir) == VIREO_ERR_INVALID_ARG);
+    assert(vireo_close(db) == VIREO_OK);
+    rm_tree(dbdir);
+
+    /* 4. IPC client rejects unsafe path traversal and crafted huge record count */
+    vireo_result_t res;
+    assert(vireo_ipc_client_query_recent("/tmp/../tmp/bad.sock", "audit", 5, &res) == VIREO_ERR_INVALID_ARG);
+
+    const char *msock = "/tmp/vireo_s5_badcnt.sock";
+    mock_ipc_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.sock_path = msock;
+    pthread_mutex_init(&ctx.mu, NULL);
+    pthread_cond_init(&ctx.cv, NULL);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, mock_ipc_bad_count_server, &ctx) == 0);
+    pthread_mutex_lock(&ctx.mu);
+    while (!ctx.ready) pthread_cond_wait(&ctx.cv, &ctx.mu);
+    pthread_mutex_unlock(&ctx.mu);
+
+    assert(vireo_ipc_client_query_recent(msock, "audit", 5, &res) == VIREO_ERR_CORRUPT);
+    assert(pthread_join(th, NULL) == 0);
+    pthread_cond_destroy(&ctx.cv);
+    pthread_mutex_destroy(&ctx.mu);
+    printf("[PASS] Hardening guards (archive CRC order, WAL .tmp ignore, nested meta backup, IPC bounds)\n");
+}
+
 int main(void) {
     test_version_and_errors();
     test_vireo_guard_aead();
@@ -718,6 +862,7 @@ int main(void) {
     test_vireo_sync_and_upgrade();
     test_signed_sync_migrate_and_archive_guard();
     test_vireo_ipc_uds();
+    test_hardening_guards();
     printf("ALL STAGE 5 TESTS PASSED\n");
     return 0;
 }

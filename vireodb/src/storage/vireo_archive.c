@@ -168,9 +168,9 @@ static int parse_and_verify_archive(const uint8_t *buf,
                                     uint32_t *out_orig_crc) {
     if (len < VIREO_ARCH_HDR_LEN) return VIREO_ERR_ARCHIVE;
     if (vireo_get_u32(buf + 0) != VIREO_ARCH_MAGIC) return VIREO_ERR_ARCHIVE;
+    if (vireo_get_u32(buf + 60) != vireo_crc32(buf, 60)) return VIREO_ERR_CHECKSUM;
     uint32_t ver = vireo_get_u32(buf + 4);
     if (ver == 0 || ver > VIREO_ARCH_VERSION) return VIREO_ERR_VERSION_MISMATCH;
-    if (vireo_get_u32(buf + 60) != vireo_crc32(buf, 60)) return VIREO_ERR_CHECKSUM;
 
     uint32_t flags = vireo_get_u32(buf + 16);
     uint32_t orig_crc = vireo_get_u32(buf + 20);

@@ -281,7 +281,9 @@ int vireo_wal_recover(const char *root_dir,
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         unsigned s = 0;
-        if (sscanf(ent->d_name, "wal-%u.log", &s) == 1 && s > 0) {
+        char tail = 0;
+        if (strncmp(ent->d_name, "wal-", 4) == 0 &&
+            sscanf(ent->d_name, "wal-%u.log%c", &s, &tail) == 1 && s > 0) {
             if (seg_cnt == seg_cap) {
                 size_t ncap = seg_cap == 0 ? 8u : seg_cap * 2u;
                 uint32_t *np = (uint32_t *)realloc(segs, ncap * sizeof(uint32_t));

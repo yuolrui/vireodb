@@ -249,6 +249,19 @@ static void print_record_jsonl(const vireo_record_t *r, int redact) {
     puts("}");
 }
 
+static int parse_u32_strict(const char *s, uint32_t *out) {
+    if (!s || s[0] == '\0' || s[0] == '-' || isspace((unsigned char)s[0])) {
+        return VIREO_ERR_INVALID_ARG;
+    }
+    char *end = NULL;
+    unsigned long v = strtoul(s, &end, 10);
+    if (!end || *end != '\0' || v > 0xFFFFFFFFul) {
+        return VIREO_ERR_INVALID_ARG;
+    }
+    *out = (uint32_t)v;
+    return VIREO_OK;
+}
+
 static int parse_args(int argc, char **argv, cli_opts_t *opts, char **pos, int *pos_cnt, int max_pos) {
     memset(opts, 0, sizeof(*opts));
     *pos_cnt = 0;
@@ -266,17 +279,26 @@ static int parse_args(int argc, char **argv, cli_opts_t *opts, char **pos, int *
         if (strcmp(argv[i], "--key-file") == 0 && i + 1 < argc) {
             key_file = argv[++i];
         } else if (strcmp(argv[i], "--key-id") == 0 && i + 1 < argc) {
-            key_id = (uint32_t)strtoul(argv[++i], NULL, 10);
+            if (parse_u32_strict(argv[++i], &key_id) != VIREO_OK) {
+                fprintf(stderr, "error: invalid --key-id value\n");
+                return VIREO_ERR_INVALID_ARG;
+            }
             got_key_id = 1;
         } else if (strcmp(argv[i], "--new-key-file") == 0 && i + 1 < argc) {
             new_key_file = argv[++i];
         } else if (strcmp(argv[i], "--new-key-id") == 0 && i + 1 < argc) {
-            new_key_id = (uint32_t)strtoul(argv[++i], NULL, 10);
+            if (parse_u32_strict(argv[++i], &new_key_id) != VIREO_OK) {
+                fprintf(stderr, "error: invalid --new-key-id value\n");
+                return VIREO_ERR_INVALID_ARG;
+            }
             got_new_key_id = 1;
         } else if (strcmp(argv[i], "--sign-key-file") == 0 && i + 1 < argc) {
             sign_key_file = argv[++i];
         } else if (strcmp(argv[i], "--sign-key-id") == 0 && i + 1 < argc) {
-            sign_key_id = (uint32_t)strtoul(argv[++i], NULL, 10);
+            if (parse_u32_strict(argv[++i], &sign_key_id) != VIREO_OK) {
+                fprintf(stderr, "error: invalid --sign-key-id value\n");
+                return VIREO_ERR_INVALID_ARG;
+            }
             got_sign_key_id = 1;
         } else if (strcmp(argv[i], "--redact") == 0) {
             opts->redact = 1;

@@ -293,7 +293,6 @@ int vireo_record_decode(const uint8_t *buf,
     uint32_t magic = vireo_get_u32(buf + 0);
     if (magic != VIREO_REC_MAGIC) return VIREO_ERR_CORRUPT;
     uint16_t ver = vireo_get_u16(buf + 4);
-    if (ver == 0 || ver > VIREO_REC_VERSION) return VIREO_ERR_VERSION_MISMATCH;
     uint16_t flags = vireo_get_u16(buf + 6);
     uint32_t payload_len = vireo_get_u32(buf + 8);
     if (payload_len < 4u) return VIREO_ERR_CORRUPT;
@@ -302,10 +301,11 @@ int vireo_record_decode(const uint8_t *buf,
     }
     size_t total = (size_t)VIREO_REC_HEADER_SIZE + (size_t)payload_len + VIREO_REC_TRAILER_SIZE;
 
-    /* Verify CRC32 before parsing any variable-length fields */
+    /* Verify CRC32 before checking version or parsing any variable-length fields */
     uint32_t expect_crc = vireo_get_u32(buf + total - VIREO_REC_TRAILER_SIZE);
     uint32_t actual_crc = vireo_crc32(buf, total - VIREO_REC_TRAILER_SIZE);
     if (expect_crc != actual_crc) return VIREO_ERR_CHECKSUM;
+    if (ver == 0 || ver > VIREO_REC_VERSION) return VIREO_ERR_VERSION_MISMATCH;
 
     size_t pos = VIREO_REC_HEADER_SIZE;
     size_t end = VIREO_REC_HEADER_SIZE + payload_len;
@@ -315,7 +315,9 @@ int vireo_record_decode(const uint8_t *buf,
 
     /* Allocate generous single arena: payload + NULs + kv structs */
     size_t kv_bytes = (size_t)extra_count * sizeof(vireo_kv_t);
-    size_t arena_cap = payload_len + (size_t)STR_FIELD_COUNT + (size_t)extra_count * 2u + kv_bytes + 64u;
+    size_t overhead = (size_t)STR_FIELD_COUNT + (size_t)extra_count * 2u + kv_bytes + 64u;
+    if ((size_t)payload_len > SIZE_MAX - overhead) return VIREO_ERR_TOO_LARGE;
+    size_t arena_cap = (size_t)payload_len + overhead;
     uint8_t *mem = (uint8_t *)malloc(arena_cap);
     if (!mem) return VIREO_ERR_NO_MEMORY;
 

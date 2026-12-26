@@ -151,18 +151,18 @@ CREATING -> ACTIVE -> SEALING -> SEALED -> ARCHIVING -> ARCHIVED
 
 ### VireoUpgrade（升级、迁移与元数据快照）
 
-- `vireo_check_upgrade()` 评估格式版本兼容与是否需要迁移；`vireo_backup_metadata()` 生成一致性元数据原子快照。
+- `vireo_check_upgrade()` 评估格式版本兼容与是否需要迁移；`vireo_backup_metadata()` 拒绝同目录/嵌套路径并输出备份审计日志，生成一致性元数据原子快照。
 - `vireo_migrate_db()` 在排他锁保护下拒绝未来不兼容版本与嵌套备份路径，先原子备份 `meta.json` 与 `manifest/` 再执行格式规范化/升级，失败自动回滚。
 
 ### VireoIPC（本机受控 IPC）
 
-- 仅使用本机 `AF_UNIX` 域套接字（权限 `0600`），通过 `SO_PEERCRED` 校验对端 UID，不监听任何 TCP/UDP 端口。
-- 对已接受连接配置 2 秒 `SO_RCVTIMEO`/`SO_SNDTIMEO` 超时防慢连接阻塞；查询最近记录前自动刷盘确保可见性。
+- 仅使用本机 `AF_UNIX` 域套接字（权限 `0600`），通过 `SO_PEERCRED`（校验 `clen == sizeof(cred)`）校验对端 UID，不监听任何 TCP/UDP 端口。
+- 限制 `max_clients`（上限 64）、校验客户端/服务端套接字路径安全性及响应 `count` 边界防恶意分配；对已接受连接配置 2 秒 `SO_RCVTIMEO`/`SO_SNDTIMEO` 超时防慢连接阻塞；查询最近记录前自动刷盘确保可见性。
 
 ### CLI 工具：`vireoctl`
 
 - 支持 `version`、`info`、`stats`、`health`、`partitions`、`recent`、`export`（支持 `--redact`）、`verify`、`verify-backup`、`rebuild-index`、`salvage`、`backup`、`backup-meta`、`migrate`、`maint`、`sync-export`、`sync-verify`、`sync-import`（支持 `--sign-key-file`/`--sign-key-id`）、`rotate-key`。
-- 加密库支持 `--key-file`/`--key-id`（及 `rotate-key` 的 `--new-key-file`/`--new-key-id`），兼容 32 字节原始密钥或 64 位十六进制文本，退出前统一调用 `vireo_guard_zeroize()` 擦除内存。
+- 加密库支持 `--key-file`/`--key-id`（及 `rotate-key` 的 `--new-key-file`/`--new-key-id`），严格校验数值型密钥 ID，兼容 32 字节原始密钥或 64 位十六进制文本，退出前统一调用 `vireo_guard_zeroize()` 擦除内存。
 
 ## 6. 内存预算、并发锁与快照隔离
 

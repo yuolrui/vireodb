@@ -94,6 +94,16 @@ static void test_record_codec_and_bounds(void) {
     /* Corrupted byte -> checksum failure */
     enc[enc_len / 2] ^= 0xFFu;
     assert(vireo_record_decode(enc, enc_len, &out, &consumed) == VIREO_ERR_CHECKSUM);
+    enc[enc_len / 2] ^= 0xFFu;
+
+    /* Single-bit corruption in version field -> checksum failure (not version mismatch) */
+    enc[4] ^= 0x01u;
+    assert(vireo_record_decode(enc, enc_len, &out, &consumed) == VIREO_ERR_CHECKSUM);
+
+    /* Intact future-version record with valid CRC -> VIREO_ERR_VERSION_MISMATCH */
+    vireo_put_u16(enc + 4, (uint16_t)(VIREO_REC_VERSION + 1u));
+    vireo_put_u32(enc + enc_len - 4u, vireo_crc32(enc, enc_len - 4u));
+    assert(vireo_record_decode(enc, enc_len, &out, &consumed) == VIREO_ERR_VERSION_MISMATCH);
     free(enc);
     printf("[PASS] test_record_codec_and_bounds\n");
 }
