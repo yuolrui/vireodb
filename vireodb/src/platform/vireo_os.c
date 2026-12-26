@@ -258,6 +258,9 @@ int vireo_os_pread_exact(int fd, void *buf, size_t len, uint64_t offset, size_t 
     uint8_t *p = (uint8_t *)buf;
     size_t total = 0;
     while (total < len) {
+        if (offset > (uint64_t)INT64_MAX || total > (uint64_t)INT64_MAX - offset) {
+            return VIREO_ERR_INVALID_ARG;
+        }
         ssize_t n = pread(fd, p + total, len - total, (off_t)(offset + total));
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -291,6 +294,9 @@ int vireo_os_pwrite_all(int fd, const void *buf, size_t len, uint64_t offset) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t total = 0;
     while (total < len) {
+        if (offset > (uint64_t)INT64_MAX || total > (uint64_t)INT64_MAX - offset) {
+            return VIREO_ERR_INVALID_ARG;
+        }
         ssize_t n = pwrite(fd, p + total, len - total, (off_t)(offset + total));
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -329,7 +335,7 @@ int vireo_os_fsync_dir(const char *dir_path) {
 }
 
 int vireo_os_truncate(int fd, uint64_t size) {
-    if (fd < 0) return VIREO_ERR_INVALID_ARG;
+    if (fd < 0 || size > (uint64_t)INT64_MAX) return VIREO_ERR_INVALID_ARG;
     while (ftruncate(fd, (off_t)size) != 0) {
         if (errno == EINTR) continue;
         return vireo_os_errno_to_vireo(errno);
@@ -369,12 +375,16 @@ int vireo_os_read_file_all(const char *path, uint8_t **out_buf, size_t *out_len,
         close(fd);
         return err;
     }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return VIREO_ERR_INVALID_ARG;
+    }
     if (st.st_size < 0) {
         close(fd);
         return VIREO_ERR_IO;
     }
     size_t sz = (size_t)st.st_size;
-    if (max_bytes > 0 && sz > max_bytes) {
+    if (sz == SIZE_MAX || (max_bytes > 0 && sz > max_bytes)) {
         close(fd);
         return VIREO_ERR_TOO_LARGE;
     }
