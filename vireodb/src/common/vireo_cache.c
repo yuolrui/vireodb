@@ -94,7 +94,7 @@ void vireo_cache_put(vireo_cache_t *c, uint64_t part_id, uint64_t offset, const 
         }
     }
 
-    while (c->tail && (c->used_bytes + len > c->max_bytes)) {
+    while (c->tail && (c->used_bytes > c->max_bytes - len)) {
         vireo_cache_entry_t *victim = c->tail;
         unlink_entry(c, victim);
         c->used_bytes -= victim->len;

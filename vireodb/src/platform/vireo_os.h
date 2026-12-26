@@ -2,6 +2,7 @@
 #define VIREO_OS_H
 
 #include "vireodb.h"
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -11,8 +12,8 @@ typedef struct vireo_logger {
     vireo_log_fn cb;
     void *user_data;
     uint64_t rate_window_ms;
-    uint64_t suppressed;
-    int64_t last_emit_ms;
+    _Atomic uint64_t suppressed;
+    _Atomic int64_t last_emit_ms;
 } vireo_logger_t;
 
 void vireo_log_emit(vireo_logger_t *logger, vireo_log_level_t level, const char *fmt, ...);

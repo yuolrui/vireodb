@@ -34,13 +34,14 @@ void vireo_log_emit(vireo_logger_t *logger, vireo_log_level_t level, const char 
 
     uint64_t now_mono = vireo_os_now_mono_ms();
     if (logger && logger->rate_window_ms > 0 && level <= VIREO_LOG_WARN) {
-        if (logger->last_emit_ms > 0 &&
-            now_mono >= (uint64_t)logger->last_emit_ms &&
-            (now_mono - (uint64_t)logger->last_emit_ms) < logger->rate_window_ms) {
-            logger->suppressed++;
+        int64_t prev_emit = atomic_load_explicit(&logger->last_emit_ms, memory_order_relaxed);
+        if (prev_emit > 0 &&
+            now_mono >= (uint64_t)prev_emit &&
+            (now_mono - (uint64_t)prev_emit) < logger->rate_window_ms) {
+            atomic_fetch_add_explicit(&logger->suppressed, 1u, memory_order_relaxed);
             return;
         }
-        logger->last_emit_ms = (int64_t)now_mono;
+        atomic_store_explicit(&logger->last_emit_ms, (int64_t)now_mono, memory_order_relaxed);
     }
 
     char body[512];
@@ -50,10 +51,10 @@ void vireo_log_emit(vireo_logger_t *logger, vireo_log_level_t level, const char 
     va_end(ap);
 
     char line[600];
-    if (logger && logger->suppressed > 0) {
+    uint64_t sup = logger ? atomic_exchange_explicit(&logger->suppressed, 0u, memory_order_relaxed) : 0u;
+    if (sup > 0) {
         snprintf(line, sizeof(line), "[vireo][%s] %s (suppressed=%llu)",
-                 vireo_level_str(level), body, (unsigned long long)logger->suppressed);
-        logger->suppressed = 0;
+                 vireo_level_str(level), body, (unsigned long long)sup);
     } else {
         snprintf(line, sizeof(line), "[vireo][%s] %s", vireo_level_str(level), body);
     }
@@ -454,9 +455,17 @@ int vireo_os_atomic_write(const char *path,
 
     if (keep_backup && vireo_os_file_exists(path)) {
         char bak_path[VIREO_MAX_PATH_LEN];
+        char bak_tmp[VIREO_MAX_PATH_LEN];
         int bn = snprintf(bak_path, sizeof(bak_path), "%s.bak", path);
-        if (bn > 0 && (size_t)bn < sizeof(bak_path)) {
-            (void)vireo_os_copy_file(path, bak_path, mode);
+        int btn = snprintf(bak_tmp, sizeof(bak_tmp), "%s/.%s.bak.%lu.%llu.tmp",
+                           pdir, base, (unsigned long)getpid(), (unsigned long long)seq_id);
+        if (bn > 0 && (size_t)bn < sizeof(bak_path) &&
+            btn > 0 && (size_t)btn < sizeof(bak_tmp)) {
+            if (vireo_os_copy_file(path, bak_tmp, mode) == VIREO_OK) {
+                if (vireo_os_rename(bak_tmp, bak_path) != VIREO_OK) {
+                    (void)unlink(bak_tmp);
+                }
+            }
         }
     }
 
@@ -533,7 +542,13 @@ int vireo_os_disk_free(const char *path, uint64_t *out_free_bytes) {
     if (statvfs(path, &st) != 0) {
         return vireo_os_errno_to_vireo(errno);
     }
-    *out_free_bytes = (uint64_t)st.f_bavail * (uint64_t)st.f_frsize;
+    uint64_t bavail = (uint64_t)st.f_bavail;
+    uint64_t frsize = (uint64_t)st.f_frsize;
+    if (frsize > 0 && bavail > UINT64_MAX / frsize) {
+        *out_free_bytes = UINT64_MAX;
+    } else {
+        *out_free_bytes = bavail * frsize;
+    }
     return VIREO_OK;
 }
 

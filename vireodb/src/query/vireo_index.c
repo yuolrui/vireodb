@@ -62,7 +62,9 @@ int vireo_index_save(const char *idx_path,
                      uint32_t file_mode) {
     if (!idx_path || !idx) return VIREO_ERR_INVALID_ARG;
     const size_t esz = 72u;
-    if (idx->count > (SIZE_MAX - IDX_HDR_SIZE - 4u) / esz) return VIREO_ERR_TOO_LARGE;
+    if (idx->count > UINT32_MAX || idx->count > (SIZE_MAX - IDX_HDR_SIZE - 4u) / esz) {
+        return VIREO_ERR_TOO_LARGE;
+    }
 
     size_t body_len = IDX_HDR_SIZE + idx->count * esz;
     size_t total = body_len + 4u;
@@ -109,6 +111,9 @@ int vireo_index_load(const char *idx_path, vireo_part_index_t *idx) {
 
     if (len < IDX_HDR_SIZE + 4u) { free(buf); return VIREO_ERR_CORRUPT; }
     if (vireo_get_u32(buf + 0) != VIREO_IDX_MAGIC) { free(buf); return VIREO_ERR_CORRUPT; }
+    uint32_t ecrc = vireo_get_u32(buf + len - 4u);
+    uint32_t acrc = vireo_crc32(buf, len - 4u);
+    if (ecrc != acrc) { free(buf); return VIREO_ERR_CHECKSUM; }
     uint32_t ver = vireo_get_u32(buf + 4);
     if (ver == 0 || ver > VIREO_IDX_VERSION) { free(buf); return VIREO_ERR_VERSION_MISMATCH; }
     uint64_t part_id = vireo_get_u64(buf + 8);
@@ -120,11 +125,6 @@ int vireo_index_load(const char *idx_path, vireo_part_index_t *idx) {
         free(buf);
         return VIREO_ERR_CORRUPT;
     }
-    size_t expect_len = len;
-
-    uint32_t ecrc = vireo_get_u32(buf + expect_len - 4u);
-    uint32_t acrc = vireo_crc32(buf, expect_len - 4u);
-    if (ecrc != acrc) { free(buf); return VIREO_ERR_CHECKSUM; }
 
     vireo_index_init(idx, part_id);
     idx->version = ver;

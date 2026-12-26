@@ -180,12 +180,71 @@ static void test_path_safety_and_bloom(void) {
     printf("[PASS] test_path_safety_and_bloom\n");
 }
 
+static void test_index_and_atomic_backup(void) {
+    const char *idx_path = "/tmp/vireo_unit_test.idx";
+    vireo_part_index_t idx;
+    vireo_index_init(&idx, 42u);
+    vireo_idx_entry_t e;
+    memset(&e, 0, sizeof(e));
+    e.block_offset = 64u;
+    e.block_len = 256u;
+    e.record_count = 3u;
+    e.min_ts_ms = 1000;
+    e.max_ts_ms = 3000;
+    e.min_seq = 1u;
+    e.max_seq = 3u;
+    e.level_mask = 1u << VIREO_LOG_INFO;
+    vireo_bloom_add_str(&e.device_bloom, "gw-1");
+    assert(vireo_index_add(&idx, &e) == VIREO_OK);
+    assert(vireo_index_save(idx_path, "/tmp", &idx, 0600u) == VIREO_OK);
+    vireo_index_free(&idx);
+
+    assert(vireo_index_load(idx_path, &idx) == VIREO_OK);
+    assert(idx.part_id == 42u && idx.count == 1u);
+    assert(vireo_bloom_may_contain_str(idx.entries[0].device_bloom, "gw-1") == 1);
+    vireo_index_free(&idx);
+
+    /* Bit-flip version byte -> VIREO_ERR_CHECKSUM */
+    uint8_t *raw = NULL;
+    size_t rlen = 0;
+    assert(vireo_os_read_file_all(idx_path, &raw, &rlen, 65536u) == VIREO_OK);
+    raw[4] ^= 0x02u;
+    assert(vireo_os_atomic_write(idx_path, "/tmp", raw, rlen, 0600u, 0, 0) == VIREO_OK);
+    assert(vireo_index_load(idx_path, &idx) == VIREO_ERR_CHECKSUM);
+
+    /* Intact future version with valid CRC -> VIREO_ERR_VERSION_MISMATCH */
+    vireo_put_u32(raw + 4, VIREO_IDX_VERSION + 1u);
+    vireo_put_u32(raw + rlen - 4u, vireo_crc32(raw, rlen - 4u));
+    assert(vireo_os_atomic_write(idx_path, "/tmp", raw, rlen, 0600u, 0, 0) == VIREO_OK);
+    free(raw);
+    assert(vireo_index_load(idx_path, &idx) == VIREO_ERR_VERSION_MISMATCH);
+    (void)vireo_os_unlink(idx_path);
+
+    /* Atomic write keep_backup creates valid .bak atomically */
+    const char *ap = "/tmp/vireo_unit_atomic.txt";
+    const char *bp = "/tmp/vireo_unit_atomic.txt.bak";
+    assert(vireo_os_atomic_write(ap, "/tmp", "v1", 2u, 0600u, 1, 0) == VIREO_OK);
+    assert(vireo_os_atomic_write(ap, "/tmp", "v2", 2u, 0600u, 1, 0) == VIREO_OK);
+    uint8_t *buf = NULL;
+    size_t blen = 0;
+    assert(vireo_os_read_file_all(ap, &buf, &blen, 64u) == VIREO_OK);
+    assert(blen == 2u && memcmp(buf, "v2", 2u) == 0);
+    free(buf);
+    assert(vireo_os_read_file_all(bp, &buf, &blen, 64u) == VIREO_OK);
+    assert(blen == 2u && memcmp(buf, "v1", 2u) == 0);
+    free(buf);
+    (void)vireo_os_unlink(ap);
+    (void)vireo_os_unlink(bp);
+    printf("[PASS] test_index_and_atomic_backup\n");
+}
+
 int main(void) {
     test_crc_and_sha256();
     test_record_codec_and_bounds();
     test_mem_limit_and_cache_lru();
     test_lz_roundtrip();
     test_path_safety_and_bloom();
+    test_index_and_atomic_backup();
     printf("All unit tests passed.\n");
     return 0;
 }
