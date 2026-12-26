@@ -130,8 +130,8 @@ CREATING -> ACTIVE -> SEALING -> SEALED -> ARCHIVING -> ARCHIVED
 1. 清理 `tmp/` 残留文件，续清 `PENDING_DELETE` 分区。
 2. 加载 `meta.json`（损坏时回退 `meta.json.bak`）和 `manifest/partitions.idx`（损坏时回退 `.bak`）。
 3. **抢救模式**：当 `VIREO_OPEN_SALVAGE_MODE` 启用且 `meta.json` / `meta.json.bak` / `manifest/` 全部缺失时，初始化降级内存元数据并直接扫描 `data/<category>/*.vdb` 重建可读取分区视图。
-4. 重放 WAL 中 `tx_id > checkpoint_tx` 的完整已提交事务（按 `seq` 幂等去重），截断损坏尾部。
-5. `vireo_verify_integrity()` 同时覆盖活动/封存 `.vdb` 与归档 `.vza` 分区（解压至临时文件后校验容器头、块 CRC/HMAC 与记录 SHA-256 链尾，并在结束时清理临时文件）。
+4. 重放 WAL 中 `tx_id > checkpoint_tx` 的完整已提交事务（按 `seq` 幂等去重并同步推进 `meta.last_hash`），截断损坏尾部。
+5. `vireo_verify_integrity()` 在分区引用计数 (`ref_count`) 保护下覆盖活动/封存 `.vdb` 与归档 `.vza` 分区（使用带进程号与原子序号的隔离临时文件，校验容器头、块边界/CRC/HMAC 与记录 SHA-256 链尾，并在退出路径释放引用与清理临时文件）；在线 `vireo_run_maintenance()` 不再盲目清空 `tmp/` 目录，并在释放空间后自动解除磁盘满降级只读状态。
 
 ## 5. 产品扩展模块 (`src/modules/`)
 

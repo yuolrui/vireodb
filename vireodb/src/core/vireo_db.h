@@ -37,6 +37,10 @@ typedef struct vireo_write_buf {
     size_t cap;
     size_t bytes;
     uint64_t last_flush_ms;
+    int      has_base;
+    uint64_t base_last_seq;
+    int64_t  base_last_ts_ms;
+    uint8_t  base_last_hash[32];
     char category[VIREO_MAX_CATEGORY_LEN];
     uint64_t part_id;
 } vireo_write_buf_t;

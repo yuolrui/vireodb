@@ -5,6 +5,7 @@
 
 #include <assert.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -191,10 +192,171 @@ static void test_disk_full_delete_crash_clock_rollback_oom(void) {
     printf("[PASS] test_disk_full_delete_crash_clock_rollback_oom\n");
 }
 
+static void test_batch_hash_chain_rollback(void) {
+    const char *dir = "/tmp/vireo_fi_batch_hc";
+    rm_rf(dir);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags |= VIREO_OPEN_HASH_CHAIN;
+    cfg.sync_mode = VIREO_SYNC_BATCH;
+
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+
+    /* Commit initial records */
+    insert_sample(db, 1760000100000LL, "hc seed 1");
+    insert_sample(db, 1760000101000LL, "hc seed 2");
+    assert(vireo_flush(db, 1) == VIREO_OK);
+
+    /* Batch of 3 records fails on flush -> all 3 statuses must report error and tail rolls back */
+    vireo_record_t batch[3];
+    vireo_batch_status_t st[3];
+    memset(batch, 0, sizeof(batch));
+    memset(st, 0, sizeof(st));
+    for (int i = 0; i < 3; i++) {
+        batch[i].category = "audit";
+        batch[i].ts_ms = 1760000102000LL + i * 1000;
+        batch[i].level = VIREO_LOG_INFO;
+        batch[i].event_type = 510;
+        batch[i].device_id = "fi-dev";
+        batch[i].message = "batch victim";
+    }
+    size_t ok_cnt = 99;
+    assert(vireo_test_set_fault(db, VIREO_FAULT_WAL_WRITE_FAIL, 1, VIREO_ERR_IO) == VIREO_OK);
+    assert(vireo_insert_batch(db, batch, 3, st, &ok_cnt) == VIREO_ERR_IO);
+    assert(ok_cnt == 0);
+    for (int i = 0; i < 3; i++) {
+        assert(st[i].err == VIREO_ERR_IO);
+    }
+
+    /* Subsequent writes after rollback must preserve hash-chain integrity */
+    insert_sample(db, 1760000110000LL, "hc after rollback 1");
+    insert_sample(db, 1760000111000LL, "hc after rollback 2");
+    assert(vireo_flush(db, 1) == VIREO_OK);
+
+    uint64_t checked = 0, bad = 0;
+    assert(vireo_verify_integrity(db, 0, &checked, &bad) == VIREO_OK);
+    assert(checked == 4 && bad == 0);
+    assert(vireo_close(db) == VIREO_OK);
+
+    rm_rf(dir);
+    printf("[PASS] test_batch_hash_chain_rollback\n");
+}
+
+static void test_wal_replay_hash_chain_continuity(void) {
+    const char *dir = "/tmp/vireo_fi_wal_hc";
+    rm_rf(dir);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags |= VIREO_OPEN_HASH_CHAIN;
+    cfg.sync_mode = VIREO_SYNC_FULL;
+
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+    insert_sample(db, 1760000200000LL, "hc before crash 1");
+    insert_sample(db, 1760000201000LL, "hc before crash 2");
+
+    /* Committed WAL + partial data write */
+    assert(vireo_test_set_fault(db, VIREO_FAULT_DATA_PARTIAL, 1, VIREO_ERR_IO) == VIREO_OK);
+    vireo_record_t r;
+    memset(&r, 0, sizeof(r));
+    r.category = "audit";
+    r.ts_ms = 1760000202000LL;
+    r.level = VIREO_LOG_WARN;
+    r.event_type = 520;
+    r.device_id = "fi-dev";
+    r.message = "hc replayed from wal";
+    assert(vireo_insert(db, &r) == VIREO_ERR_IO);
+    assert(vireo_close(db) == VIREO_OK);
+
+    /* Reopen replays WAL record and must advance meta.last_hash */
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+    insert_sample(db, 1760000203000LL, "hc after wal replay");
+
+    uint64_t checked = 0, bad = 0;
+    assert(vireo_verify_integrity(db, 0, &checked, &bad) == VIREO_OK);
+    assert(checked == 4 && bad == 0);
+    assert(vireo_close(db) == VIREO_OK);
+
+    rm_rf(dir);
+    printf("[PASS] test_wal_replay_hash_chain_continuity\n");
+}
+
+typedef struct {
+    vireo_db *db;
+    int do_maint;
+    int failed;
+} verify_race_ctx_t;
+
+static void *verify_race_worker(void *arg) {
+    verify_race_ctx_t *ctx = (verify_race_ctx_t *)arg;
+    for (int i = 0; i < 8; i++) {
+        if (ctx->do_maint) {
+            if (vireo_run_maintenance(ctx->db) != VIREO_OK) {
+                ctx->failed = 1;
+                return NULL;
+            }
+        } else {
+            uint64_t checked = 0, bad = 0;
+            if (vireo_verify_integrity(ctx->db, 0, &checked, &bad) != VIREO_OK ||
+                checked < 5 || bad != 0) {
+                ctx->failed = 1;
+                return NULL;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void test_concurrent_verify_archived_and_maintenance(void) {
+    const char *dir = "/tmp/vireo_fi_vfy_race";
+    rm_rf(dir);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.sync_mode = VIREO_SYNC_FULL;
+    cfg.open_flags |= VIREO_OPEN_HASH_CHAIN;
+
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+    for (int i = 0; i < 5; i++) {
+        insert_sample(db, 1760000300000LL + i * 1000, "archived verify race");
+    }
+    assert(vireo_rotate(db, "audit") == VIREO_OK);
+    vireo_partition_info_t parts[4];
+    size_t pcnt = 0;
+    assert(vireo_list_partitions(db, parts, 4, &pcnt) == VIREO_OK);
+    assert(pcnt == 1);
+    assert(vireo_archive_partition(db, parts[0].id) == VIREO_OK);
+
+    pthread_t th[3];
+    verify_race_ctx_t ctx[3] = {
+        { db, 0, 0 },
+        { db, 0, 0 },
+        { db, 1, 0 }
+    };
+    for (int i = 0; i < 3; i++) {
+        assert(pthread_create(&th[i], NULL, verify_race_worker, &ctx[i]) == 0);
+    }
+    for (int i = 0; i < 3; i++) {
+        assert(pthread_join(th[i], NULL) == 0);
+        assert(ctx[i].failed == 0);
+    }
+    assert(vireo_close(db) == VIREO_OK);
+
+    rm_rf(dir);
+    printf("[PASS] test_concurrent_verify_archived_and_maintenance\n");
+}
+
 int main(void) {
     test_corrupt_tail_and_wal_recovery();
     test_manifest_backup_and_corrupt_index_fallback();
     test_disk_full_delete_crash_clock_rollback_oom();
+    test_batch_hash_chain_rollback();
+    test_wal_replay_hash_chain_continuity();
+    test_concurrent_verify_archived_and_maintenance();
     printf("All fault injection tests passed.\n");
     return 0;
 }

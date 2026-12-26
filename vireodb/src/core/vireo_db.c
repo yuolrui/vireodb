@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 
 #include "vireo_db.h"
 #include "vireo_archive.h"
@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -188,7 +189,49 @@ static void clear_wbuf(vireo_db *db, vireo_write_buf_t *wb) {
     }
     wb->count = 0;
     wb->bytes = 0;
+    wb->has_base = 0;
     wb->last_flush_ms = vireo_os_now_mono_ms();
+}
+
+static void rollback_wbuf_locked(vireo_db *db, vireo_write_buf_t *wb) {
+    if (wb->has_base) {
+        int other_has_recs = 0;
+        for (size_t i = 0; i < db->wbuf_count; i++) {
+            if (&db->wbufs[i] != wb && db->wbufs[i].count > 0) {
+                other_has_recs = 1;
+                break;
+            }
+        }
+        if (!other_has_recs) {
+            pthread_rwlock_wrlock(&db->meta_rwlock);
+            db->meta.last_seq = wb->base_last_seq;
+            db->meta.last_ts_ms = wb->base_last_ts_ms;
+            if (db->hash_chain_enabled) {
+                memcpy(db->meta.last_hash, wb->base_last_hash, 32);
+            }
+            pthread_rwlock_unlock(&db->meta_rwlock);
+        }
+    }
+    clear_wbuf(db, wb);
+}
+
+static void mark_dropped_wbuf_statuses(const vireo_write_buf_t *wb,
+                                       vireo_batch_status_t *statuses,
+                                       size_t status_count,
+                                       int err) {
+    if (!statuses || !wb || wb->count == 0) return;
+    for (size_t j = 0; j < wb->count; j++) {
+        uint64_t seq = wb->recs[j].seq;
+        uint64_t pid = wb->recs[j].part_id;
+        for (size_t k = 0; k < status_count; k++) {
+            if (statuses[k].err == VIREO_OK &&
+                statuses[k].seq == seq &&
+                statuses[k].partition_id == pid) {
+                statuses[k].err = err;
+                break;
+            }
+        }
+    }
 }
 
 static int create_new_partition_locked(vireo_db *db,
@@ -631,6 +674,7 @@ static int replay_wal_records(vireo_db *db, const vireo_wal_record_t *recs, size
             if (dec.seq > slot->meta.max_seq) slot->meta.max_seq = dec.seq;
             if (dec.seq > db->meta.last_seq) db->meta.last_seq = dec.seq;
             if (dec.ts_ms > db->meta.last_ts_ms) db->meta.last_ts_ms = dec.ts_ms;
+            if (dec.has_hash) memcpy(db->meta.last_hash, dec.record_hash, 32);
             (void)vireo_part_meta_save(db->root_dir, &slot->meta, db->cfg.file_mode, 0);
             replayed++;
         }
@@ -1234,6 +1278,13 @@ int vireo_internal_insert_batch(vireo_db *db,
             wb->cap = ncap;
         }
 
+        if (wb->count == 0) {
+            wb->has_base = 1;
+            wb->base_last_seq = db->meta.last_seq;
+            wb->base_last_ts_ms = db->meta.last_ts_ms;
+            memcpy(wb->base_last_hash, db->meta.last_hash, 32);
+        }
+
         vireo_wbuf_rec_t *wr = &wb->recs[wb->count++];
         memset(wr, 0, sizeof(*wr));
         wr->part_id = slot->meta.id;
@@ -1245,11 +1296,6 @@ int vireo_internal_insert_batch(vireo_db *db,
         wr->data = tracked;
         wr->len = enc_len;
         wb->bytes += enc_len;
-
-        uint64_t prev_last_seq = db->meta.last_seq;
-        int64_t  prev_last_ts  = db->meta.last_ts_ms;
-        uint8_t  prev_last_hash[32];
-        memcpy(prev_last_hash, db->meta.last_hash, 32);
 
         pthread_rwlock_wrlock(&db->meta_rwlock);
         if (seq > db->meta.last_seq) db->meta.last_seq = seq;
@@ -1275,17 +1321,19 @@ int vireo_internal_insert_batch(vireo_db *db,
             int ferr = flush_one_wbuf_locked(db, wb, db->cfg.sync_mode == VIREO_SYNC_FULL);
             if (ferr != VIREO_OK) {
                 if (first_err == VIREO_OK) first_err = ferr;
+                size_t dropped = wb->count;
                 pthread_rwlock_wrlock(&db->meta_rwlock);
-                db->meta.last_seq = prev_last_seq;
-                db->meta.last_ts_ms = prev_last_ts;
-                if (db->hash_chain_enabled) memcpy(db->meta.last_hash, prev_last_hash, 32);
-                db->write_failures++;
+                db->write_failures += dropped;
+                if (db->write_count >= dropped) db->write_count -= dropped;
+                else db->write_count = 0;
                 pthread_rwlock_unlock(&db->meta_rwlock);
+                mark_dropped_wbuf_statuses(wb, statuses, count, ferr);
                 if (statuses) statuses[i].err = ferr;
-                ok_cnt--;
-                fail_cnt++;
-                /* Roll back failed buffered records so caller can safely retry */
-                clear_wbuf(db, wb);
+                if (ok_cnt >= dropped) ok_cnt -= dropped;
+                else ok_cnt = 0;
+                fail_cnt += dropped;
+                /* Roll back failed buffered records & meta tail so caller can retry safely */
+                rollback_wbuf_locked(db, wb);
                 break;
             }
         }
@@ -1293,8 +1341,25 @@ int vireo_internal_insert_batch(vireo_db *db,
 
     /* Flush batch if sync_mode != BUFFER and caller passed multiple records */
     if (count > 1 && db->cfg.sync_mode != VIREO_SYNC_BUFFER) {
-        int ferr = vireo_db_flush_locked(db, 1);
-        if (ferr != VIREO_OK && first_err == VIREO_OK) first_err = ferr;
+        for (size_t bi = 0; bi < db->wbuf_count; bi++) {
+            vireo_write_buf_t *wb = &db->wbufs[bi];
+            if (wb->count == 0) continue;
+            int ferr = flush_one_wbuf_locked(db, wb, 1);
+            if (ferr != VIREO_OK) {
+                if (first_err == VIREO_OK) first_err = ferr;
+                size_t dropped = wb->count;
+                pthread_rwlock_wrlock(&db->meta_rwlock);
+                db->write_failures += dropped;
+                if (db->write_count >= dropped) db->write_count -= dropped;
+                else db->write_count = 0;
+                pthread_rwlock_unlock(&db->meta_rwlock);
+                mark_dropped_wbuf_statuses(wb, statuses, count, ferr);
+                if (ok_cnt >= dropped) ok_cnt -= dropped;
+                else ok_cnt = 0;
+                fail_cnt += dropped;
+                rollback_wbuf_locked(db, wb);
+            }
+        }
     }
 
     vireo_db_unlock_write(db);
@@ -1375,7 +1440,10 @@ int vireo_internal_delete_partition(vireo_db *db, uint64_t part_id) {
     }
 
     err = vireo_db_delete_part_files_locked(db, slot);
-    if (err == VIREO_OK) db->maint_deleted_partitions++;
+    if (err == VIREO_OK) {
+        db->maint_deleted_partitions++;
+        vireo_log_emit(&db->logger, VIREO_LOG_INFO, "deleted partition %llu", (unsigned long long)part_id);
+    }
     pthread_rwlock_unlock(&db->meta_rwlock);
     vireo_db_unlock_write(db);
     return err;
@@ -1515,7 +1583,9 @@ int vireo_internal_run_maintenance(vireo_db *db) {
     uint64_t io_used = 0;
     uint32_t parts_done = 0;
 
-    (void)vireo_os_clean_dir_files(db->tmp_dir);
+    /* Note: Do not purge tmp/ during online maintenance because concurrent readers
+     * (qarch_*), integrity checks (verify_arch_*), or key rotation (rekey_*) may
+     * hold active temp files. Full tmp/ cleanup runs safely in vireo_internal_open(). */
 
     /* Collect candidate IDs safely under read lock */
     uint64_t *del_ids = NULL;
@@ -1583,8 +1653,21 @@ int vireo_internal_run_maintenance(vireo_db *db) {
 
     free(del_ids);
     free(arch_ids);
+    uint64_t free_bytes = 0;
+    int recovered_disk = 0;
+    if (vireo_os_disk_free(db->root_dir, &free_bytes) == VIREO_OK &&
+        free_bytes >= db->cfg.min_free_disk_bytes) {
+        recovered_disk = 1;
+    }
     pthread_rwlock_wrlock(&db->meta_rwlock);
     db->maint_runs++;
+    if (db->degraded_disk_full && recovered_disk && parts_done > 0) {
+        db->degraded_disk_full = 0;
+        db->read_only_degraded = 0;
+        vireo_log_emit(&db->logger, VIREO_LOG_INFO,
+                       "disk space recovered (%llu bytes free); leaving degraded read-only mode",
+                       (unsigned long long)free_bytes);
+    }
     pthread_rwlock_unlock(&db->meta_rwlock);
     return VIREO_OK;
 }
@@ -1615,16 +1698,20 @@ int vireo_internal_verify_integrity(vireo_db *db, uint64_t part_id, uint64_t *ch
         char rel[128];
         char arch_rel[128];
         int is_arch = 0;
+        int held_ref = 0;
         rel[0] = '\0';
         arch_rel[0] = '\0';
-        pthread_rwlock_rdlock(&db->meta_rwlock);
+        pthread_rwlock_wrlock(&db->meta_rwlock);
         vireo_part_slot_t *s = vireo_db_find_part_locked(db, ids[i]);
-        if (s) {
+        if (s && s->meta.state != VIREO_PART_DELETED && s->meta.state != VIREO_PART_PENDING_DELETE) {
+            s->ref_count++;
+            held_ref = 1;
             is_arch = s->meta.is_archived;
             snprintf(rel, sizeof(rel), "%s", s->meta.data_relpath);
             snprintf(arch_rel, sizeof(arch_rel), "%s", s->meta.archive_relpath);
         }
         pthread_rwlock_unlock(&db->meta_rwlock);
+        if (!held_ref) continue;
 
         char vdb_path[VIREO_MAX_PATH_LEN];
         char tmp_arch_vdb[VIREO_MAX_PATH_LEN];
@@ -1634,43 +1721,61 @@ int vireo_internal_verify_integrity(vireo_db *db, uint64_t part_id, uint64_t *ch
             char arch_path[VIREO_MAX_PATH_LEN];
             if (!arch_rel[0] || vireo_db_full_path(db, arch_rel, arch_path, sizeof(arch_path)) != VIREO_OK) {
                 tot_bad++;
+                vireo_db_release_part_ref(db, ids[i]);
                 continue;
             }
-            char tname[64];
-            snprintf(tname, sizeof(tname), "verify_arch_%llu_%ld.vdb",
-                     (unsigned long long)ids[i], (long)getpid());
+            static _Atomic uint64_t vfy_tmp_seq = 0;
+            uint64_t tseq = atomic_fetch_add_explicit(&vfy_tmp_seq, 1u, memory_order_relaxed) + 1u;
+            char tname[96];
+            snprintf(tname, sizeof(tname), "verify_arch_%llu_%ld_%llu.vdb",
+                     (unsigned long long)ids[i], (long)getpid(), (unsigned long long)tseq);
             if (vireo_os_join_path(tmp_arch_vdb, sizeof(tmp_arch_vdb), db->tmp_dir, tname) != VIREO_OK) {
                 tot_bad++;
+                vireo_db_release_part_ref(db, ids[i]);
                 continue;
             }
             if (vireo_archive_decompress_file(arch_path, tmp_arch_vdb, db->cfg.file_mode) != VIREO_OK) {
                 tot_bad++;
                 (void)vireo_os_unlink(tmp_arch_vdb);
+                vireo_db_release_part_ref(db, ids[i]);
                 continue;
             }
             snprintf(vdb_path, sizeof(vdb_path), "%s", tmp_arch_vdb);
         } else {
-            if (!rel[0] || vireo_db_full_path(db, rel, vdb_path, sizeof(vdb_path)) != VIREO_OK) continue;
+            if (!rel[0] || vireo_db_full_path(db, rel, vdb_path, sizeof(vdb_path)) != VIREO_OK) {
+                tot_bad++;
+                vireo_db_release_part_ref(db, ids[i]);
+                continue;
+            }
         }
 
         int fd = -1;
         if (vireo_os_open_read(vdb_path, &fd) != VIREO_OK) {
+            tot_bad++;
             if (tmp_arch_vdb[0]) (void)vireo_os_unlink(tmp_arch_vdb);
+            vireo_db_release_part_ref(db, ids[i]);
             continue;
         }
         uint64_t fsz = 0;
         if (vireo_os_file_size(vdb_path, &fsz) != VIREO_OK) {
+            tot_bad++;
             vireo_os_close(fd);
             if (tmp_arch_vdb[0]) (void)vireo_os_unlink(tmp_arch_vdb);
+            vireo_db_release_part_ref(db, ids[i]);
             continue;
         }
 
         uint64_t off = VIREO_VDB_HDR_SIZE;
         while (off < fsz) {
+            if (fsz - off < 4u) { tot_bad++; break; }
             vireo_block_hdr_t bh;
             int herr = vireo_part_read_block_hdr(fd, off, &bh);
             if (herr == VIREO_ERR_NOT_FOUND) break; /* footer */
             if (herr != VIREO_OK) { tot_bad++; break; }
+            if (fsz - off < VIREO_BLK_HDR_SIZE || bh.block_len > fsz - off - VIREO_BLK_HDR_SIZE) {
+                tot_bad++;
+                break;
+            }
             uint8_t *payload = NULL;
             size_t plen = 0;
             const vireo_key_t *enc_key = db->encrypted ? &db->cfg.encryption_key : NULL;
@@ -1703,6 +1808,7 @@ int vireo_internal_verify_integrity(vireo_db *db, uint64_t part_id, uint64_t *ch
         }
         vireo_os_close(fd);
         if (tmp_arch_vdb[0]) (void)vireo_os_unlink(tmp_arch_vdb);
+        vireo_db_release_part_ref(db, ids[i]);
     }
     free(ids);
     if (checked) *checked = tot_checked;
@@ -1741,12 +1847,16 @@ static int copy_tree_recursive(const char *src, const char *dst, uint32_t dir_mo
 
 int vireo_internal_backup(vireo_db *db, const char *dest_dir) {
     if (!db || !dest_dir || !vireo_os_path_is_safe(dest_dir)) return VIREO_ERR_INVALID_ARG;
-    size_t rlen = strlen(db->root_dir);
-    while (rlen > 1 && db->root_dir[rlen - 1] == '/') rlen--;
-    if (strncmp(dest_dir, db->root_dir, rlen) == 0 &&
-        (dest_dir[rlen] == '\0' || dest_dir[rlen] == '/')) {
-        return VIREO_ERR_INVALID_ARG;
-    }
+    char *rroot = realpath(db->root_dir, NULL);
+    char *rdest = realpath(dest_dir, NULL);
+    const char *rp = rroot ? rroot : db->root_dir;
+    const char *dp = rdest ? rdest : dest_dir;
+    size_t rlen = strlen(rp);
+    while (rlen > 1 && rp[rlen - 1] == '/') rlen--;
+    int nested = (strncmp(dp, rp, rlen) == 0 && (dp[rlen] == '\0' || dp[rlen] == '/'));
+    free(rroot);
+    free(rdest);
+    if (nested) return VIREO_ERR_INVALID_ARG;
 
     int err = vireo_db_lock_write(db);
     if (err != VIREO_OK) return err;
@@ -1775,6 +1885,7 @@ int vireo_internal_backup(vireo_db *db, const char *dest_dir) {
                 (void)vireo_os_close(lfd);
             }
         }
+        vireo_log_emit(&db->logger, VIREO_LOG_INFO, "backup completed to %s", dest_dir);
     }
     vireo_db_unlock_write(db);
     return err;
@@ -1923,6 +2034,10 @@ int vireo_internal_rotate_key(vireo_db *db, const vireo_key_t *new_key) {
                              &db->cfg.encryption_key);
     }
 
+    if (err == VIREO_OK) {
+        vireo_log_emit(&db->logger, VIREO_LOG_INFO,
+                       "encryption key rotated: %u -> %u", old_key.key_id, new_key->key_id);
+    }
     vireo_guard_zeroize(&old_key, sizeof(old_key));
     free(items);
     pthread_rwlock_unlock(&db->meta_rwlock);

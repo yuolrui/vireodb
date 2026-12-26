@@ -239,9 +239,11 @@ static int open_part_for_cursor(vireo_cursor *c, const snap_part_t *sp) {
         uint64_t off = VIREO_VDB_HDR_SIZE;
         size_t cap = 0;
         while (off < fsz) {
+            if (fsz - off < VIREO_BLK_HDR_SIZE) break;
             vireo_block_hdr_t bh;
             int herr = vireo_part_read_block_hdr(fd, off, &bh);
             if (herr != VIREO_OK) break;
+            if (bh.block_len > fsz - off - VIREO_BLK_HDR_SIZE) break;
             if (c->seq_off_cnt == cap) {
                 size_t ncap = cap == 0 ? 32u : cap * 2u;
                 uint64_t *np = (uint64_t *)realloc(c->seq_offsets, ncap * sizeof(*np));
@@ -517,15 +519,19 @@ static int fetch_next_matching(vireo_cursor *c, vireo_record_t *out_rec) {
                 }
             } else {
                 if (c->scan_off < c->cur_file_size) {
-                    vireo_block_hdr_t bh;
-                    int herr = vireo_part_read_block_hdr(c->cur_fd, c->scan_off, &bh);
-                    if (herr == VIREO_OK) {
-                        next_blk_off = c->scan_off;
-                        c->scan_off += VIREO_BLK_HDR_SIZE + bh.block_len;
-                        have_blk = 1;
-                    } else {
-                        if (herr != VIREO_ERR_NOT_FOUND) c->skipped_corrupt++;
+                    if (c->cur_file_size - c->scan_off < VIREO_BLK_HDR_SIZE) {
                         have_blk = 0;
+                    } else {
+                        vireo_block_hdr_t bh;
+                        int herr = vireo_part_read_block_hdr(c->cur_fd, c->scan_off, &bh);
+                        if (herr == VIREO_OK && bh.block_len <= c->cur_file_size - c->scan_off - VIREO_BLK_HDR_SIZE) {
+                            next_blk_off = c->scan_off;
+                            c->scan_off += VIREO_BLK_HDR_SIZE + bh.block_len;
+                            have_blk = 1;
+                        } else {
+                            if (herr != VIREO_ERR_NOT_FOUND) c->skipped_corrupt++;
+                            have_blk = 0;
+                        }
                     }
                 }
             }
