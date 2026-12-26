@@ -1190,9 +1190,12 @@ int vireo_internal_insert_batch(vireo_db *db,
         int64_t ts_ms = rec->ts_ms != 0 ? rec->ts_ms : vireo_os_now_utc_ms();
         uint64_t seq = rec->seq != 0 ? rec->seq : (db->meta.last_seq + 1u);
 
-        /* Clock rollback detection */
-        int64_t margin_ms = (int64_t)db->cfg.clock_rollback_margin_sec * 1000LL;
-        if (db->meta.last_ts_ms > 0 && ts_ms + margin_ms < db->meta.last_ts_ms) {
+        /* Clock rollback detection (overflow-safe) */
+        uint64_t margin_ms = (db->cfg.clock_rollback_margin_sec > UINT64_MAX / 1000u)
+                           ? UINT64_MAX
+                           : (db->cfg.clock_rollback_margin_sec * 1000u);
+        if (db->meta.last_ts_ms > 0 && ts_ms < db->meta.last_ts_ms &&
+            ((uint64_t)db->meta.last_ts_ms - (uint64_t)ts_ms) > margin_ms) {
             db->clock_rollback_warnings++;
             db->degraded_clock_rollback = 1;
             vireo_log_emit(&db->logger, VIREO_LOG_WARN,
@@ -1579,7 +1582,9 @@ int vireo_internal_run_maintenance(vireo_db *db) {
 
     uint64_t start_ms = vireo_os_now_mono_ms();
     int64_t now_utc = vireo_os_now_utc_ms();
-    int64_t margin_ms = (int64_t)db->cfg.clock_rollback_margin_sec * 1000LL;
+    uint64_t margin_ms = (db->cfg.clock_rollback_margin_sec > UINT64_MAX / 1000u)
+                       ? UINT64_MAX
+                       : (db->cfg.clock_rollback_margin_sec * 1000u);
     uint64_t io_used = 0;
     uint32_t parts_done = 0;
 
@@ -1606,22 +1611,29 @@ int vireo_internal_run_maintenance(vireo_db *db) {
             continue;
         }
         int64_t ref_ts = s->meta.max_ts_ms > 0 ? s->meta.max_ts_ms : s->meta.sealed_ts_ms;
-        if (s->meta.state == VIREO_PART_ARCHIVED && db->cfg.archive_retention_sec > 0 && ref_ts > 0) {
-            int64_t exp_ms = (int64_t)db->cfg.archive_retention_sec * 1000LL + margin_ms;
-            if (now_utc - ref_ts >= exp_ms) {
+        if (ref_ts <= 0 || now_utc <= ref_ts) continue;
+        uint64_t age_ms = (uint64_t)now_utc - (uint64_t)ref_ts;
+        if (s->meta.state == VIREO_PART_ARCHIVED && db->cfg.archive_retention_sec > 0) {
+            uint64_t base_ms = (db->cfg.archive_retention_sec > UINT64_MAX / 1000u)
+                             ? UINT64_MAX : (db->cfg.archive_retention_sec * 1000u);
+            uint64_t exp_ms = (base_ms > UINT64_MAX - margin_ms) ? UINT64_MAX : (base_ms + margin_ms);
+            if (age_ms >= exp_ms) {
                 del_ids[del_n++] = s->meta.id;
             }
-        } else if (s->meta.state == VIREO_PART_SEALED && ref_ts > 0) {
+        } else if (s->meta.state == VIREO_PART_SEALED) {
             if (db->cfg.retention_sec > 0) {
-                int64_t exp_ms = (int64_t)db->cfg.retention_sec * 1000LL + margin_ms;
-                if (now_utc - ref_ts >= exp_ms) {
+                uint64_t base_ms = (db->cfg.retention_sec > UINT64_MAX / 1000u)
+                                 ? UINT64_MAX : (db->cfg.retention_sec * 1000u);
+                uint64_t exp_ms = (base_ms > UINT64_MAX - margin_ms) ? UINT64_MAX : (base_ms + margin_ms);
+                if (age_ms >= exp_ms) {
                     del_ids[del_n++] = s->meta.id;
                     continue;
                 }
             }
             if (db->cfg.archive_after_sec > 0) {
-                int64_t arch_ms = (int64_t)db->cfg.archive_after_sec * 1000LL;
-                if (now_utc - ref_ts >= arch_ms) {
+                uint64_t arch_ms = (db->cfg.archive_after_sec > UINT64_MAX / 1000u)
+                                 ? UINT64_MAX : (db->cfg.archive_after_sec * 1000u);
+                if (age_ms >= arch_ms) {
                     arch_ids[arch_n++] = s->meta.id;
                 }
             }

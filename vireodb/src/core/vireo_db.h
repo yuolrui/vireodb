@@ -1,6 +1,10 @@
 #ifndef VIREO_DB_INTERNAL_H
 #define VIREO_DB_INTERNAL_H
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "vireodb.h"
 #include "vireo_cache.h"
 #include "vireo_index.h"
