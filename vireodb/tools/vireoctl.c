@@ -4,9 +4,18 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t g_serve_stop = 0;
+
+static void on_serve_signal(int sig) {
+    (void)sig;
+    g_serve_stop = 1;
+}
 
 typedef struct cli_opts {
     int has_key;
@@ -16,6 +25,10 @@ typedef struct cli_opts {
     int has_sign_key;
     vireo_key_t sign_key;
     int redact;
+    uint32_t socket_mode;
+    int has_allow_uid;
+    uint32_t allow_uid;
+    uint32_t max_msg_bytes;
 } cli_opts_t;
 
 static const char *part_state_name(vireo_part_state_t st) {
@@ -117,7 +130,10 @@ static void print_usage(const char *prog) {
         "  --new-key-id <id>      New encryption key ID (for rotate-key)\n"
         "  --sign-key-file <path> 32-byte raw or 64-char hex HMAC key file (for sync-*)\n"
         "  --sign-key-id <id>     HMAC signing key ID (uint32, for sync-*)\n"
-        "  --redact               Mask sensitive fields (IP/user/session/request) on export\n\n"
+        "  --redact               Mask sensitive fields (IP/user/session/request) on export/sql\n"
+        "  --socket-mode <octal>  AF_UNIX socket mode for serve (default 0600)\n"
+        "  --allow-uid <uid>      Allowed peer UID for serve (default: current euid)\n"
+        "  --max-msg-bytes <n>    Max IPC frame payload bytes for serve (default 65536)\n\n"
         "Commands:\n"
         "  version\n"
         "  info <db_dir>\n"
@@ -126,6 +142,8 @@ static void print_usage(const char *prog) {
         "  partitions <db_dir>\n"
         "  recent <db_dir> [category|all] [limit]\n"
         "  export <db_dir> [category|all] [limit]\n"
+        "  sql <db_dir> <statement>\n"
+        "  serve <db_dir> <socket_path>\n"
         "  verify <db_dir>\n"
         "  verify-backup <backup_dir>\n"
         "  rebuild-index <db_dir> [part_id]\n"
@@ -320,6 +338,32 @@ static int parse_args(int argc, char **argv, cli_opts_t *opts, char **pos, int *
             got_sign_key_id = 1;
         } else if (strcmp(argv[i], "--redact") == 0) {
             opts->redact = 1;
+        } else if (strcmp(argv[i], "--socket-mode") == 0 && i + 1 < argc) {
+            const char *ms = argv[++i];
+            if (!ms[0]) {
+                fprintf(stderr, "error: invalid --socket-mode value\n");
+                return VIREO_ERR_INVALID_ARG;
+            }
+            errno = 0;
+            char *end = NULL;
+            unsigned long mv = strtoul(ms, &end, 8);
+            if (errno == ERANGE || !end || *end != '\0' || mv == 0 || mv > 0777ul) {
+                fprintf(stderr, "error: --socket-mode must be an octal permission in 0001..0777\n");
+                return VIREO_ERR_INVALID_ARG;
+            }
+            opts->socket_mode = (uint32_t)mv;
+        } else if (strcmp(argv[i], "--allow-uid") == 0 && i + 1 < argc) {
+            if (parse_u32_strict(argv[++i], &opts->allow_uid) != VIREO_OK) {
+                fprintf(stderr, "error: invalid --allow-uid value\n");
+                return VIREO_ERR_INVALID_ARG;
+            }
+            opts->has_allow_uid = 1;
+        } else if (strcmp(argv[i], "--max-msg-bytes") == 0 && i + 1 < argc) {
+            if (parse_u32_strict(argv[++i], &opts->max_msg_bytes) != VIREO_OK ||
+                opts->max_msg_bytes < 1024u || opts->max_msg_bytes > VIREO_IPC_MAX_MSG_LEN) {
+                fprintf(stderr, "error: --max-msg-bytes must be in 1024..%u\n", VIREO_IPC_MAX_MSG_LEN);
+                return VIREO_ERR_INVALID_ARG;
+            }
         } else if (strncmp(argv[i], "--", 2) == 0) {
             fprintf(stderr, "error: unknown or incomplete option %s\n", argv[i]);
             return VIREO_ERR_INVALID_ARG;
@@ -553,6 +597,115 @@ int main(int argc, char **argv) {
             fprintf(stderr, "error: vireo_cursor_next: %s\n", vireo_strerror(err));
             goto out;
         }
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "sql") == 0 && npos >= 3) {
+        const char *stmt = pos[2];
+        const char *sp = stmt;
+        while (*sp && isspace((unsigned char)*sp)) sp++;
+        int is_select = (tolower((unsigned char)sp[0]) == 's' &&
+                         tolower((unsigned char)sp[1]) == 'e' &&
+                         tolower((unsigned char)sp[2]) == 'l' &&
+                         tolower((unsigned char)sp[3]) == 'e' &&
+                         tolower((unsigned char)sp[4]) == 'c' &&
+                         tolower((unsigned char)sp[5]) == 't' &&
+                         !isalnum((unsigned char)sp[6]) && sp[6] != '_');
+        vireo_db *db = NULL;
+        if (open_db(pos[1], is_select ? VIREO_OPEN_READ_ONLY : 0u, &opts, &db) != VIREO_OK) goto out;
+        vireo_sql_result_t sres;
+        memset(&sres, 0, sizeof(sres));
+        int err = vireo_sql_exec(db, stmt, NULL, 0, &sres);
+        if (err != VIREO_OK) {
+            fprintf(stderr, "error: vireo_sql_exec: %s\n", vireo_strerror(err));
+            vireo_close(db);
+            goto out;
+        }
+        if (sres.kind == VIREO_SQL_RES_ROWS) {
+            for (size_t i = 0; i < sres.rows.count; i++) {
+                print_record_jsonl(&sres.rows.records[i], opts.redact);
+            }
+        } else if (sres.kind == VIREO_SQL_RES_AGG) {
+            printf("{\"total_count\":%llu,\"scanned_records\":%llu,\"buckets\":[",
+                   (unsigned long long)sres.agg.total_count,
+                   (unsigned long long)sres.agg.scanned_records);
+            for (size_t i = 0; i < sres.agg.count; i++) {
+                const vireo_agg_bucket_t *b = &sres.agg.buckets[i];
+                if (i > 0) fputc(',', stdout);
+                printf("{\"bucket_ts_ms\":%lld,\"event_type\":%u,\"level\":%u,\"key\":",
+                       (long long)b->bucket_ts_ms, b->event_type, (unsigned)b->level);
+                fprint_json_str(stdout, b->key);
+                printf(",\"count\":%llu,\"bytes\":%llu}",
+                       (unsigned long long)b->count, (unsigned long long)b->bytes);
+            }
+            puts("]}");
+        } else if (sres.kind == VIREO_SQL_RES_INSERT) {
+            printf("{\"inserted_seq\":%llu}\n", (unsigned long long)sres.inserted_seq);
+        }
+        vireo_sql_free_result(&sres);
+        vireo_close(db);
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "serve") == 0 && npos >= 3) {
+        vireo_config_t cfg;
+        vireo_config_init(&cfg);
+        cfg.open_flags = VIREO_OPEN_CREATE;
+        cfg.bg_auto_flush = 1;
+        if (opts.has_key) {
+            cfg.open_flags |= VIREO_OPEN_ENCRYPTED;
+            cfg.has_encryption_key = 1;
+            cfg.encryption_key = opts.key;
+        }
+        vireo_db *db = NULL;
+        int err = vireo_open(pos[1], &cfg, &db);
+        vireo_guard_zeroize(&cfg.encryption_key, sizeof(cfg.encryption_key));
+        if (err != VIREO_OK) {
+            fprintf(stderr, "error: vireo_open(%s): %s\n", pos[1], vireo_strerror(err));
+            goto out;
+        }
+        vireo_ipc_config_t icfg;
+        memset(&icfg, 0, sizeof(icfg));
+        icfg.socket_mode = opts.socket_mode ? opts.socket_mode : 0600u;
+        icfg.max_msg_bytes = opts.max_msg_bytes ? opts.max_msg_bytes : 65536u;
+        icfg.restrict_uid = 1;
+        icfg.allowed_uid = opts.has_allow_uid ? opts.allow_uid : (uint32_t)geteuid();
+
+        vireo_ipc_server *srv = NULL;
+        err = vireo_ipc_server_start(db, pos[2], &icfg, &srv);
+        if (err != VIREO_OK) {
+            fprintf(stderr, "error: vireo_ipc_server_start(%s): %s\n", pos[2], vireo_strerror(err));
+            vireo_close(db);
+            goto out;
+        }
+
+        g_serve_stop = 0;
+        sigset_t block_set, old_set;
+        sigemptyset(&block_set);
+        sigaddset(&block_set, SIGINT);
+        sigaddset(&block_set, SIGTERM);
+        (void)sigprocmask(SIG_BLOCK, &block_set, &old_set);
+
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = on_serve_signal;
+        sigemptyset(&sa.sa_mask);
+        (void)sigaction(SIGINT, &sa, NULL);
+        (void)sigaction(SIGTERM, &sa, NULL);
+
+        printf("listening=%s mode=%04o allowed_uid=%u max_msg_bytes=%u\n",
+               pos[2], (unsigned)icfg.socket_mode, icfg.allowed_uid, icfg.max_msg_bytes);
+        fflush(stdout);
+
+        while (!g_serve_stop) {
+            (void)sigsuspend(&old_set);
+        }
+        (void)sigprocmask(SIG_SETMASK, &old_set, NULL);
+
+        (void)vireo_ipc_server_stop(srv);
+        (void)vireo_close(db);
         rc = 0;
         goto out;
     }

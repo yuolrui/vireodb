@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Minimal zero-dependency Python 3 client for VireoDB AF_UNIX IPC (VIPC v1)."""
+
+import socket
+import struct
+import sys
+import zlib
+
+VIPC_MAGIC = 0x43504956
+VIPC_VERSION = 1
+
+OP_PING = 1
+OP_INSERT = 2
+OP_QUERY_RECENT = 3
+OP_QUERY = 6
+OP_AGGREGATE = 7
+OP_SQL = 8
+
+PARAM_NULL = 0
+PARAM_INT64 = 1
+PARAM_UINT64 = 2
+PARAM_STRING = 3
+
+SQL_RES_ROWS = 1
+SQL_RES_AGG = 2
+SQL_RES_INSERT = 3
+
+ROW_EXT_STRS = (
+    "category", "device_id", "src_ip", "dst_ip", "action",
+    "policy", "result", "user", "session_id", "request_id", "message",
+)
+
+
+def _pack_str(s: str | None) -> bytes:
+    if not s:
+        return struct.pack("<I", 0)
+    b = s.encode("utf-8")
+    return struct.pack("<I", len(b)) + b
+
+
+def _unpack_str(buf: bytes, off: int) -> tuple[str | None, int]:
+    (length,) = struct.unpack_from("<I", buf, off)
+    off += 4
+    if off + length > len(buf):
+        raise ValueError("truncated string in VIPC payload")
+    if length == 0:
+        return None, off
+    return buf[off:off + length].decode("utf-8", errors="replace"), off + length
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    chunks = []
+    got = 0
+    while got < n:
+        chunk = sock.recv(n - got)
+        if not chunk:
+            raise ConnectionError("unexpected EOF from VireoDB IPC server")
+        chunks.append(chunk)
+        got += len(chunk)
+    return b"".join(chunks)
+
+
+def _unpack_ext_rows(buf: bytes, off: int) -> dict:
+    (
+        count, scanned, pruned, skipped, has_more,
+        next_part_id, next_offset, next_seq, snapshot_seq, _resv
+    ) = struct.unpack_from("<IQQQIQQQQI", buf, off)
+    off += 68
+    rows = []
+    for _ in range(count):
+        seq, ts_ms, level, event_type, idem = struct.unpack_from("<QqBIQ", buf, off)
+        off += 29
+        row = {
+            "seq": seq,
+            "ts_ms": ts_ms,
+            "level": level,
+            "event_type": event_type,
+            "idempotency_key": idem,
+        }
+        for name in ROW_EXT_STRS:
+            row[name], off = _unpack_str(buf, off)
+        rows.append(row)
+    return {
+        "kind": "rows",
+        "rows": rows,
+        "scanned_records": scanned,
+        "pruned_partitions": pruned,
+        "skipped_corrupt": skipped,
+        "has_more": bool(has_more),
+        "next_part_id": next_part_id,
+        "next_offset": next_offset,
+        "next_seq": next_seq,
+        "snapshot_seq": snapshot_seq,
+    }
+
+
+def _unpack_agg(buf: bytes, off: int) -> dict:
+    count, total_count, scanned, skipped = struct.unpack_from("<IQQQ", buf, off)
+    off += 28
+    buckets = []
+    for _ in range(count):
+        bucket_ts_ms, event_type, level, bcount, bbytes = struct.unpack_from("<qIBQQ", buf, off)
+        off += 29
+        key, off = _unpack_str(buf, off)
+        buckets.append({
+            "bucket_ts_ms": bucket_ts_ms,
+            "event_type": event_type,
+            "level": level,
+            "key": key or "",
+            "count": bcount,
+            "bytes": bbytes,
+        })
+    return {
+        "kind": "agg",
+        "total_count": total_count,
+        "scanned_records": scanned,
+        "skipped_corrupt": skipped,
+        "buckets": buckets,
+    }
+
+
+class VireoClient:
+    def __init__(self, socket_path: str, timeout: float = 2.0):
+        self.socket_path = socket_path
+        self.timeout = timeout
+
+    def _rpc(self, opcode: int, body: bytes = b"") -> tuple[int, bytes]:
+        crc = zlib.crc32(body) & 0xFFFFFFFF if body else 0
+        hdr = struct.pack("<IHHII", VIPC_MAGIC, VIPC_VERSION, opcode, len(body), crc)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(self.timeout)
+            s.connect(self.socket_path)
+            s.sendall(hdr + body)
+            rep_hdr = _recv_exact(s, 16)
+            magic, ver, _op, rep_len, rep_crc = struct.unpack("<IHHII", rep_hdr)
+            if magic != VIPC_MAGIC or ver != VIPC_VERSION:
+                raise ValueError("invalid VIPC response header")
+            rep_body = _recv_exact(s, rep_len) if rep_len > 0 else b""
+            if rep_len > 0 and (zlib.crc32(rep_body) & 0xFFFFFFFF) != rep_crc:
+                raise ValueError("VIPC response CRC32 mismatch")
+        if len(rep_body) < 4:
+            raise ValueError("VIPC response missing status code")
+        (status,) = struct.unpack_from("<i", rep_body, 0)
+        return status, rep_body[4:]
+
+    def ping(self) -> str:
+        status, extra = self._rpc(OP_PING)
+        if status != 0:
+            raise RuntimeError(f"vireo ping error: {status}")
+        return extra.decode("utf-8", errors="replace")
+
+    def sql(self, statement: str, params: list | None = None) -> dict:
+        params = params or []
+        parts = [_pack_str(statement), struct.pack("<I", len(params))]
+        for p in params:
+            if p is None:
+                parts.append(struct.pack("<B", PARAM_NULL))
+            elif isinstance(p, bool):
+                parts.append(struct.pack("<Bq", PARAM_INT64, int(p)))
+            elif isinstance(p, int):
+                if p >= 0:
+                    parts.append(struct.pack("<BQ", PARAM_UINT64, p))
+                else:
+                    parts.append(struct.pack("<Bq", PARAM_INT64, p))
+            elif isinstance(p, str):
+                parts.append(struct.pack("<B", PARAM_STRING) + _pack_str(p))
+            else:
+                raise TypeError(f"unsupported SQL param type: {type(p).__name__}")
+        status, extra = self._rpc(OP_SQL, b"".join(parts))
+        if status != 0:
+            raise RuntimeError(f"vireo sql error: {status}")
+        (kind,) = struct.unpack_from("<I", extra, 0)
+        if kind == SQL_RES_ROWS:
+            return _unpack_ext_rows(extra, 4)
+        if kind == SQL_RES_AGG:
+            return _unpack_agg(extra, 4)
+        if kind == SQL_RES_INSERT:
+            (seq,) = struct.unpack_from("<Q", extra, 4)
+            return {"kind": "insert", "inserted_seq": seq}
+        raise ValueError(f"unknown SQL result kind: {kind}")
+
+    def query_recent(self, category: str | None = None, limit: int = 10) -> list[dict]:
+        body = struct.pack("<I", limit) + _pack_str(category)
+        status, extra = self._rpc(OP_QUERY_RECENT, body)
+        if status != 0:
+            raise RuntimeError(f"vireo query_recent error: {status}")
+        (count,) = struct.unpack_from("<I", extra, 0)
+        off = 4
+        rows = []
+        for _ in range(count):
+            seq, ts_ms, level, event_type = struct.unpack_from("<QqBI", extra, off)
+            off += 21
+            cat, off = _unpack_str(extra, off)
+            dev, off = _unpack_str(extra, off)
+            act, off = _unpack_str(extra, off)
+            msg, off = _unpack_str(extra, off)
+            rows.append({
+                "seq": seq,
+                "ts_ms": ts_ms,
+                "level": level,
+                "event_type": event_type,
+                "category": cat,
+                "device_id": dev,
+                "action": act,
+                "message": msg,
+            })
+        return rows
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print(f"usage: {sys.argv[0]} <unix_socket_path>", file=sys.stderr)
+        sys.exit(1)
+    client = VireoClient(sys.argv[1])
+    ver = client.ping()
+    assert ver == "0.3.0", ver
+    ins1 = client.sql(
+        "INSERT INTO audit (ts_ms, level, event_type, device_id, action, message) VALUES (?, ?, ?, ?, ?, ?)",
+        [1762100001000, 3, 501, "py-gw", "DENY", "blocked via python"],
+    )
+    ins2 = client.sql(
+        "INSERT INTO audit (ts_ms, level, event_type, device_id, action, message) VALUES (?, ?, ?, ?, ?, ?)",
+        [1762100002000, 2, 502, "py-gw", "ALLOW", "allowed via python"],
+    )
+    assert ins1["inserted_seq"] == 1 and ins2["inserted_seq"] == 2
+    rows = client.sql(
+        "SELECT * FROM audit WHERE device_id = ? AND message LIKE ? ORDER BY ts_ms DESC LIMIT 5",
+        ["py-gw", "%blocked%"],
+    )
+    assert len(rows["rows"]) == 1 and rows["rows"][0]["action"] == "DENY"
+    agg = client.sql("SELECT COUNT(*) FROM audit WHERE device_id = ?", ["py-gw"])
+    assert agg["total_count"] == 2
+    recent = client.query_recent("audit", 5)
+    assert len(recent) == 2
+    rejected = False
+    try:
+        client.sql("DROP TABLE audit")
+    except RuntimeError:
+        rejected = True
+    assert rejected, "DROP TABLE must be rejected"
+    print(f"[PASS] Python VIPC client verified against vireodb {ver}")

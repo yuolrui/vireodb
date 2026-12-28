@@ -1,0 +1,66 @@
+# VireoIPC (`VIPC` v1) 本地协议规范
+
+VireoIPC 仅监听本机 **Unix Domain Socket (`AF_UNIX`, `SOCK_STREAM`)**，不开放任何 TCP/UDP 端口。适合 PHP-FPM、Python、Go、Node.js 等多进程运行时安全并发访问同一个 VireoDB 实例（单服务端进程持有 `fcntl` 写锁）。
+
+启动服务端：
+
+```bash
+vireoctl serve /path/to/vireo_db /tmp/vireodb.sock
+# 可选：--socket-mode 0600 --allow-uid $(id -u) --max-msg-bytes 65536
+# 加密库附加：--key-file /path/to/key --key-id 1
+```
+
+## 1. 帧格式（小端序 Little-Endian）
+
+每次请求/响应为一个独立短连接帧（服务端默认 2 秒收发超时）：
+
+| 偏移 | 类型 | 说明 |
+| --- | --- | --- |
+| `0..3` | `uint32` | Magic = `0x43504956`（ASCII `"VIPC"`） |
+| `4..5` | `uint16` | Version = `1` |
+| `6..7` | `uint16` | Opcode（见下表） |
+| `8..11` | `uint32` | `body_len`（不超过服务端 `max_msg_bytes` 与 `262144`） |
+| `12..15` | `uint32` | `crc32`（IEEE CRC32 覆盖 `body[0..body_len-1]`；空体为 `0`） |
+| `16..` | `bytes` | `body` |
+
+所有字符串采用 **长度前缀** 编码：`uint32 len` + `len` 字节 UTF-8/原始字节（无末尾 `\0`；`len=0` 表示空或 NULL）。
+
+**响应体首 4 字节** 恒为 `int32 status`（`0` = `VIREO_OK`，负数对应 `VIREO_ERR_*` 错误码）。
+
+## 2. Opcode 与载荷
+
+| Opcode | 名称 | 请求体 | 响应载荷（`status == 0` 后） |
+| --- | --- | --- | --- |
+| `1` | `PING` | 空 | ASCII 版本号字节（如 `"0.3.0"`） |
+| `2` | `INSERT` | `int64 ts_ms`, `uint8 level`, `uint32 event_type`, `str category`, `str device_id`, `str action`, `str message` | `uint64 seq` |
+| `3` | `QUERY_RECENT` | `uint32 n`, `str category` | `uint32 count` + `count` 条精简行（`seq`, `ts_ms`, `level`, `event_type`, `cat`, `dev`, `action`, `msg`） |
+| `4` | `STATS` | 空 | C `vireo_stats_t` 原始结构 |
+| `5` | `HEALTH` | 空 | C `vireo_health_t` 原始结构 |
+| `6` | `QUERY` | `QueryFilter`（88B 固定头 + 13 个字符串） | `ExtendedRows`（68B 分页元信息 + `count` 条完整行） |
+| `7` | `AGGREGATE` | `uint32 group_by`, `uint64 bucket_ms`, `QueryFilter` | `AggResult`（28B 头 + `count` 个分桶） |
+| `8` | `SQL` | `str sql`, `uint32 param_count`（`<=128`）, `param[]` | `uint32 kind`（`1`=Rows, `2`=Agg, `3`=Insert）+ 对应载荷 |
+
+### `SQL` 参数编码（`param[i]`）
+
+| `uint8 type` | 后续字段 | 含义 |
+| --- | --- | --- |
+| `0` | 无 | `NULL` |
+| `1` | `int64` | 有符号 64 位整数 |
+| `2` | `uint64` | 无符号 64 位整数 |
+| `3` | `str`（`uint32 len` + bytes） | 字符串参数 |
+
+### `SQL` 响应载荷
+
+- `kind == 1` (`VIREO_SQL_RES_ROWS`)：`ExtendedRows`
+  - 头部（68B）：`uint32 count`, `uint64 scanned_records`, `uint64 pruned_partitions`, `uint64 skipped_corrupt`, `uint32 has_more`, `uint64 next_part_id`, `uint64 next_offset`, `uint64 next_seq`, `uint64 snapshot_seq`, `uint32 reserved`
+  - 每行：`uint64 seq`, `int64 ts_ms`, `uint8 level`, `uint32 event_type`, `uint64 idempotency_key` + 11 个字符串（`category`, `device_id`, `src_ip`, `dst_ip`, `action`, `policy`, `result`, `user`, `session_id`, `request_id`, `message`）
+- `kind == 2` (`VIREO_SQL_RES_AGG`)：`AggResult`
+  - 头部（28B）：`uint32 count`, `uint64 total_count`, `uint64 scanned_records`, `uint64 skipped_corrupt`
+  - 每桶：`int64 bucket_ts_ms`, `uint32 event_type`, `uint8 level`, `uint64 count`, `uint64 bytes`, `str key`
+- `kind == 3` (`VIREO_SQL_RES_INSERT`)：`uint64 inserted_seq`
+
+## 3. 安全边界
+
+- **默认对端 UID 校验**：`vireoctl serve` 默认仅允许同 `euid` 进程连接（Linux `SO_PEERCRED`）。
+- **权限隔离**：默认 socket 文件权限 `0600`。
+- **SQL 子集限制**：仅允许单分类 `SELECT`/`COUNT(*)`/`GROUP BY`/`ORDER BY`/`LIMIT`/`OFFSET` 与 `INSERT INTO`，拒绝多语句、注释、`JOIN`/`UNION`/子查询、`OR`、`DROP`/`DELETE`/`UPDATE`。

@@ -13,6 +13,7 @@
 │ 可选扩展模块层 (src/modules/)                                    │
 │ vireo_crypto.{h,c} (VireoGuard) | vireo_sync.c (VireoSync)     │
 │ vireo_upgrade.c (升级/备份)      | vireo_ipc.c (AF_UNIX IPC)     │
+│ vireo_sql.c (轻量参数化 SQL 子集)                                │
 ├────────────────────────────────────────────────────────────────┤
 │ 核心编排层 (src/core/vireo_db.{h,c})                             │
 │ 并发控制、快照引用计数、写入/刷新/滚动/归档/密钥轮换/抢救模式       │
@@ -155,14 +156,21 @@ CREATING -> ACTIVE -> SEALING -> SEALED -> ARCHIVING -> ARCHIVED
 - `vireo_check_upgrade()` 评估格式版本兼容与是否需要迁移；`vireo_backup_metadata()` 拒绝同目录/嵌套路径并输出备份审计日志，生成一致性元数据原子快照。
 - `vireo_migrate_db()` 在排他锁保护下拒绝未来不兼容版本与嵌套备份路径，先原子备份 `meta.json` 与 `manifest/` 再执行格式规范化/升级，失败自动回滚。
 
-### VireoIPC（本机受控 IPC）
+### VireoIPC（本机受控 IPC）与轻量 SQL 子集
 
-- 仅使用本机 `AF_UNIX` 域套接字（权限 `0600`），通过 `SO_PEERCRED`（校验 `clen == sizeof(cred)`）校验对端 UID，不监听任何 TCP/UDP 端口。
-- 限制 `max_clients`（上限 64）、校验客户端/服务端套接字路径安全性及响应 `count` 边界防恶意分配；对已接受连接配置 2 秒 `SO_RCVTIMEO`/`SO_SNDTIMEO` 超时防慢连接阻塞；查询最近记录前自动刷盘确保可见性。
+- 仅使用本机 `AF_UNIX` 域套接字（默认权限 `0600`），通过 `SO_PEERCRED`（校验 `clen == sizeof(cred)`）校验对端 UID，不监听任何 TCP/UDP 端口。
+- 协议支持 `PING`、`INSERT`、`QUERY_RECENT`、`STATS`、`HEALTH`、`QUERY`、`AGGREGATE` 与 `SQL`（见 [ipc_protocol.md](ipc_protocol.md)）。
+- 限制 `max_clients`（上限 64）、校验客户端/服务端套接字路径安全性及响应 `count`/参数数量边界防恶意分配；对已接受连接配置 2 秒 `SO_RCVTIMEO`/`SO_SNDTIMEO` 超时防慢连接阻塞；读查询前自动刷盘确保可见性。
+- `src/modules/vireo_sql.c` 提供可选单分类参数化 SQL 子集（`SELECT`/`WHERE`/`LIKE`/`COUNT(*)`/`GROUP BY`/`ORDER BY`/`LIMIT`/`OFFSET` 与 `INSERT INTO`），显式拒绝注释、多语句、`JOIN`/`UNION`/子查询、`OR`、DDL、`DELETE`/`UPDATE`。
+
+### 后台维护调度与轮转自日志
+
+- `bg_auto_flush` / `bg_maint_interval_ms` 启用可选内置后台线程（基于 `CLOCK_MONOTONIC`），支持 `vireo_set_bg_paused()` 暂停/恢复。
+- `log_file_path` / `log_max_bytes` / `log_max_files` / `log_rate_window_ms` 支持数据库自日志限速与轮转落盘。
 
 ### CLI 工具：`vireoctl`
 
-- 支持 `version`、`info`、`stats`、`health`、`partitions`、`recent`、`export`（支持 `--redact`）、`verify`、`verify-backup`、`rebuild-index`、`salvage`、`backup`、`backup-meta`、`migrate`、`maint`、`sync-export`、`sync-verify`、`sync-import`（支持 `--sign-key-file`/`--sign-key-id`）、`rotate-key`。
+- 支持 `version`、`info`、`stats`、`health`、`partitions`、`recent`、`export`（支持 `--redact`）、`sql`、`serve`（`AF_UNIX` 前台服务）、`verify`、`verify-backup`、`rebuild-index`、`salvage`、`backup`、`backup-meta`、`migrate`、`maint`、`sync-export`、`sync-verify`、`sync-import`（支持 `--sign-key-file`/`--sign-key-id`）、`rotate-key`。
 - 加密库支持 `--key-file`/`--key-id`（及 `rotate-key` 的 `--new-key-file`/`--new-key-id`），严格校验数值型密钥 ID，兼容 32 字节原始密钥或 64 位十六进制文本，退出前统一调用 `vireo_guard_zeroize()` 擦除内存。
 
 ## 6. 内存预算、并发锁与快照隔离

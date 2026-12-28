@@ -37,6 +37,8 @@ vireoctl health <db_dir>
 vireoctl partitions <db_dir>
 vireoctl recent <db_dir> [category|all] [limit]
 vireoctl [--redact] export <db_dir> [category|all] [limit]
+vireoctl [--redact] sql <db_dir> "<SELECT ... | INSERT ...>"
+vireoctl [--socket-mode 0600] [--allow-uid <uid>] [--max-msg-bytes <n>] serve <db_dir> <socket_path>
 vireoctl verify <db_dir>
 vireoctl verify-backup <backup_dir>
 vireoctl rebuild-index <db_dir> [part_id]
@@ -51,7 +53,7 @@ vireoctl [--sign-key-file <k> --sign-key-id <id>] sync-verify <bundle_path>
 vireoctl [--sign-key-file <k> --sign-key-id <id>] sync-import <db_dir> <bundle_path>
 ```
 
-> 加密库操作需附加 `--key-file <path> --key-id <id>`（支持 32 字节原始密钥或 64 位十六进制密钥文件，程序退出前自动清零内存，不在命令行暴露密钥内容）。`.vsync` 离线增量包附加 `--sign-key-file`/`--sign-key-id` 后启用 HMAC-SHA256 防篡改签名（v2 格式，校验与导入拒绝降级为未签名包）。
+> 加密库操作需附加 `--key-file <path> --key-id <id>`（支持 32 字节原始密钥或 64 位十六进制密钥文件，程序退出前自动清零内存，不在命令行暴露密钥内容）。`.vsync` 离线增量包附加 `--sign-key-file`/`--sign-key-id` 后启用 HMAC-SHA256 防篡改签名（v2 格式，校验与导入拒绝降级为未签名包）。`vireoctl serve` 仅监听本机 `AF_UNIX` 域套接字，默认权限 `0600` 并限制仅允许当前 `euid` 连接（协议见 [ipc_protocol.md](ipc_protocol.md)）。
 
 ## 2. 嵌入式部署建议
 
