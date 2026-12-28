@@ -1497,19 +1497,31 @@ int vireo_internal_archive_partition(vireo_db *db, uint64_t part_id) {
     }
 
     pthread_rwlock_wrlock(&db->meta_rwlock);
+    if (err == VIREO_OK && slot->ref_count > 0) {
+        err = VIREO_ERR_LOCK_BUSY;
+    }
     if (err == VIREO_OK) {
-        slot->meta.state = VIREO_PART_ARCHIVED;
-        slot->meta.is_archived = 1;
-        slot->meta.physical_bytes = arch_bytes;
-        slot->meta.has_index = 0;
-        vireo_index_free(&slot->idx);
-        slot->idx_loaded = 0;
-        (void)vireo_part_meta_save(db->root_dir, &slot->meta, db->cfg.file_mode, 0);
-        (void)vireo_os_unlink(vdb_path);
-        (void)vireo_os_unlink(idx_path);
-        vireo_cache_invalidate_partition(&db->cache, slot->meta.id);
-        db->maint_archived_partitions++;
-    } else {
+        vireo_part_meta_t next_meta = slot->meta;
+        next_meta.state = VIREO_PART_ARCHIVED;
+        next_meta.is_archived = 1;
+        next_meta.physical_bytes = arch_bytes;
+        next_meta.has_index = 0;
+        err = vireo_part_meta_save(db->root_dir, &next_meta, db->cfg.file_mode, 0);
+        if (err == VIREO_OK) {
+            slot->meta = next_meta;
+            vireo_index_free(&slot->idx);
+            slot->idx_loaded = 0;
+            (void)vireo_os_unlink(vdb_path);
+            (void)vireo_os_unlink(idx_path);
+            vireo_cache_invalidate_partition(&db->cache, slot->meta.id);
+            db->maint_archived_partitions++;
+            vireo_log_emit(&db->logger, VIREO_LOG_INFO,
+                           "archived partition %llu (%llu bytes)",
+                           (unsigned long long)part_id, (unsigned long long)arch_bytes);
+        }
+    }
+    if (err != VIREO_OK) {
+        (void)vireo_os_unlink(arch_path);
         slot->meta.state = VIREO_PART_SEALED;
         (void)vireo_part_meta_save(db->root_dir, &slot->meta, db->cfg.file_mode, 0);
     }

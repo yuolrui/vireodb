@@ -943,7 +943,40 @@ static void test_hardening_guards(void) {
     assert(vireo_part_meta_load(mdir, 1u, &pm, &ub) == VIREO_ERR_VERSION_MISMATCH);
     rm_tree(mdir);
 
-    printf("[PASS] Hardening guards (archive CRC order, WAL .tmp ignore, nested meta backup, IPC bounds, sync/manifest)\n");
+    /* 7. Symlinked non-existent nested backup rejected & busy archive preserves .vdb */
+    const char *bdir = "/tmp/vireo_s5_bk_guard";
+    const char *blink = "/tmp/vireo_s5_bk_link";
+    rm_tree(bdir);
+    unlink(blink);
+    vireo_config_t bcfg;
+    vireo_config_init(&bcfg);
+    bcfg.open_flags = VIREO_OPEN_CREATE;
+    vireo_db *bdb = NULL;
+    assert(vireo_open(bdir, &bcfg, &bdb) == VIREO_OK);
+    vireo_record_t brec;
+    memset(&brec, 0, sizeof(brec));
+    brec.category = "audit";
+    brec.message = "backup-guard";
+    assert(vireo_insert(bdb, &brec) == VIREO_OK);
+    assert(vireo_rotate(bdb, "audit") == VIREO_OK);
+    assert(symlink(bdir, blink) == 0);
+    assert(vireo_backup(bdb, "/tmp/vireo_s5_bk_link/new_sub/bak") == VIREO_ERR_INVALID_ARG);
+    vireo_partition_info_t bpi[4];
+    size_t bpicnt = 0;
+    assert(vireo_list_partitions(bdb, bpi, 4, &bpicnt) == VIREO_OK && bpicnt == 1);
+    vireo_query_t bq;
+    memset(&bq, 0, sizeof(bq));
+    bq.category = "audit";
+    vireo_cursor *bcur = NULL;
+    assert(vireo_cursor_open(bdb, &bq, &bcur) == VIREO_OK);
+    assert(vireo_archive_partition(bdb, bpi[0].id) == VIREO_ERR_LOCK_BUSY);
+    assert(vireo_cursor_close(bcur) == VIREO_OK);
+    assert(vireo_archive_partition(bdb, bpi[0].id) == VIREO_OK);
+    assert(vireo_close(bdb) == VIREO_OK);
+    unlink(blink);
+    rm_tree(bdir);
+
+    printf("[PASS] Hardening guards (archive CRC order, WAL .tmp ignore, nested meta backup, IPC bounds, sync/manifest, symlink/archive)\n");
 }
 
 int main(void) {
