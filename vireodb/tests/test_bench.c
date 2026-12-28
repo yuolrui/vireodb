@@ -486,6 +486,8 @@ static void bench_sparse_index_pruning(const char *dir, int enable_field_index) 
 typedef struct ipc_bench_ctx {
     const char *sock;
     int id;
+    int keep_alive;
+    atomic_int_fast64_t *next_ts;
     atomic_int stop;
     atomic_int errors;
     atomic_uint_fast64_t inserts;
@@ -497,6 +499,13 @@ static void *ipc_bench_worker(void *arg) {
     ipc_bench_ctx_t *c = (ipc_bench_ctx_t *)arg;
     char dev[32];
     snprintf(dev, sizeof(dev), "ipc-w-%d", c->id);
+    vireo_ipc_conn *conn = NULL;
+    if (c->keep_alive) {
+        if (vireo_ipc_connect(c->sock, 2000u, &conn) != VIREO_OK) {
+            atomic_fetch_add(&c->errors, 1);
+            return NULL;
+        }
+    }
     int64_t i = 0;
     while (!atomic_load(&c->stop)) {
         vireo_sql_result_t sres;
@@ -505,36 +514,52 @@ static void *ipc_bench_worker(void *arg) {
         if ((i % 3) != 2) {
             vireo_sql_param_t p[3];
             memset(p, 0, sizeof(p));
-            p[0].type = VIREO_SQL_PARAM_INT64;  p[0].i64 = 1762300000000LL + c->id * 100000LL + i;
+            p[0].type = VIREO_SQL_PARAM_INT64;
+            p[0].i64 = atomic_fetch_add(c->next_ts, 1);
             p[1].type = VIREO_SQL_PARAM_STRING; p[1].str = dev;
             p[2].type = VIREO_SQL_PARAM_STRING; p[2].str = "ipc bench payload";
-            err = vireo_ipc_client_sql(c->sock,
-                                       "INSERT INTO audit (ts_ms, device_id, message) VALUES (?, ?, ?)",
-                                       p, 3, &sres);
+            if (conn) {
+                err = vireo_ipc_conn_sql(conn,
+                                         "INSERT INTO audit (ts_ms, device_id, message) VALUES (?, ?, ?)",
+                                         p, 3, &sres);
+            } else {
+                err = vireo_ipc_client_sql(c->sock,
+                                           "INSERT INTO audit (ts_ms, device_id, message) VALUES (?, ?, ?)",
+                                           p, 3, &sres);
+            }
             if (err == VIREO_OK) atomic_fetch_add(&c->inserts, 1);
         } else {
             vireo_sql_param_t p;
             memset(&p, 0, sizeof(p));
             p.type = VIREO_SQL_PARAM_STRING;
             p.str = dev;
-            err = vireo_ipc_client_sql(c->sock,
-                                       "SELECT * FROM audit WHERE device_id = ? ORDER BY ts_ms DESC LIMIT 5",
-                                       &p, 1, &sres);
+            if (conn) {
+                err = vireo_ipc_conn_sql(conn,
+                                         "SELECT * FROM audit WHERE device_id = ? ORDER BY ts_ms DESC LIMIT 5",
+                                         &p, 1, &sres);
+            } else {
+                err = vireo_ipc_client_sql(c->sock,
+                                           "SELECT * FROM audit WHERE device_id = ? ORDER BY ts_ms DESC LIMIT 5",
+                                           &p, 1, &sres);
+            }
             if (err == VIREO_OK) atomic_fetch_add(&c->selects, 1);
         }
         uint64_t dt = vireo_os_now_mono_us() - t0;
         atomic_fetch_add(&c->total_us, dt);
         vireo_sql_free_result(&sres);
         if (err != VIREO_OK) {
+            fprintf(stderr, "ipc_bench_worker err=%d (%s) ka=%d id=%d iter=%lld\n",
+                    err, vireo_strerror(err), c->keep_alive, c->id, (long long)i);
             atomic_fetch_add(&c->errors, 1);
             break;
         }
         i++;
     }
+    if (conn) (void)vireo_ipc_close(conn);
     return NULL;
 }
 
-static void bench_ipc_sql_concurrent(const char *dir, const char *sock) {
+static void bench_ipc_sql_concurrent(const char *dir, const char *sock, int keep_alive) {
     rm_rf(dir);
     unlink(sock);
 
@@ -558,12 +583,16 @@ static void bench_ipc_sql_concurrent(const char *dir, const char *sock) {
     vireo_ipc_server *srv = NULL;
     assert(vireo_ipc_server_start(db, sock, &icfg, &srv) == VIREO_OK);
 
+    atomic_int_fast64_t next_ts;
+    atomic_init(&next_ts, 1762300000000LL);
     ipc_bench_ctx_t ctxs[4];
     pthread_t ths[4];
     for (int i = 0; i < 4; i++) {
         memset(&ctxs[i], 0, sizeof(ctxs[i]));
         ctxs[i].sock = sock;
         ctxs[i].id = i;
+        ctxs[i].keep_alive = keep_alive;
+        ctxs[i].next_ts = &next_ts;
         atomic_init(&ctxs[i].stop, 0);
         atomic_init(&ctxs[i].errors, 0);
         atomic_init(&ctxs[i].inserts, 0);
@@ -595,7 +624,8 @@ static void bench_ipc_sql_concurrent(const char *dir, const char *sock) {
     int fd_after = read_proc_fd_count();
     assert(fd_before < 0 || fd_after <= fd_before + 1);
 
-    printf("  IPC SQL (1.0s, 4W mix)  : %.0f ops/s (ins=%llu sel=%llu avg=%.1f us errors=%d proc_fd=%d->%d)\n",
+    printf("  IPC SQL %-15s : %.0f ops/s (ins=%llu sel=%llu avg=%.1f us errors=%d proc_fd=%d->%d)\n",
+           keep_alive ? "(4W keep-alive)" : "(4W short-conn)",
            sec > 0.0 ? (double)total_ops / sec : 0.0,
            (unsigned long long)ins,
            (unsigned long long)sel,
@@ -627,8 +657,9 @@ int main(void) {
     /* 4. Concurrent writer + readers + maintenance soak check */
     bench_concurrent_soak("/tmp/vireo_bench_soak");
 
-    /* 5. Concurrent AF_UNIX IPC SQL throughput check */
-    bench_ipc_sql_concurrent("/tmp/vireo_bench_ipc", "/tmp/vireo_bench_ipc.sock");
+    /* 5. Concurrent AF_UNIX IPC SQL throughput check (short-conn vs keep-alive) */
+    bench_ipc_sql_concurrent("/tmp/vireo_bench_ipc", "/tmp/vireo_bench_ipc.sock", 0);
+    bench_ipc_sql_concurrent("/tmp/vireo_bench_ipc_ka", "/tmp/vireo_bench_ipc_ka.sock", 1);
 
     printf("Benchmark suite completed successfully.\n");
     return 0;

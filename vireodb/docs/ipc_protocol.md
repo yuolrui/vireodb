@@ -12,7 +12,7 @@ vireoctl serve /path/to/vireo_db /tmp/vireodb.sock
 
 ## 1. 帧格式（小端序 Little-Endian）
 
-每次请求/响应为一个独立短连接帧（服务端默认 2 秒收发超时）：
+服务端同时兼容**短连接**与**长连接复用（Keep-Alive）**：同一个 `AF_UNIX` 连接可连续发送多个请求帧，服务端仅在建连时执行一次 `SO_PEERCRED` 校验；客户端主动关闭（EOF）时服务端静默释放会话。服务端默认 2 秒收发超时，并在收到停止信号时通过 `shutdown(fd, SHUT_RD)` 立即唤醒空闲长连接工作线程退出。C 客户端可使用 `vireo_ipc_connect` / `vireo_ipc_conn_*` / `vireo_ipc_close`；Python/PHP 示例客户端均支持可选 `keep_alive` 模式。
 
 | 偏移 | 类型 | 说明 |
 | --- | --- | --- |
@@ -63,4 +63,4 @@ vireoctl serve /path/to/vireo_db /tmp/vireodb.sock
 
 - **默认对端 UID 校验**：`vireoctl serve` 默认仅允许同 `euid` 进程连接（Linux `SO_PEERCRED`）。
 - **权限隔离**：默认 socket 文件权限 `0600`。
-- **SQL 子集限制**：仅允许单分类 `SELECT`/`COUNT(*)`/`GROUP BY`/`ORDER BY`/`LIMIT`/`OFFSET` 与 `INSERT INTO`，拒绝多语句、注释、`JOIN`/`UNION`/子查询、`OR`、`DROP`/`DELETE`/`UPDATE`。
+- **SQL 子集限制**：仅允许单分类 `SELECT`/`COUNT(*)`/`GROUP BY`/`ORDER BY`/`LIMIT`/`OFFSET` 与 `INSERT INTO`（`WHERE` 支持 `kv('key')` 字符串等值与整数范围过滤，单查询限一个 `kv` 键），拒绝多语句、注释、`JOIN`/`UNION`/子查询、`OR`、`DROP`/`DELETE`/`UPDATE`。

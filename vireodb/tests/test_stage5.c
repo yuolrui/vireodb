@@ -1376,6 +1376,160 @@ static void test_ipc_concurrency_and_slow_client(void) {
     printf("[PASS] VireoIPC bounded concurrent workers (slow-client isolation + max_clients shedding + 4x8 SQL inserts)\n");
 }
 
+static void test_sql_kv_and_ipc_keepalive(void) {
+    const char *dir = "/tmp/vireo_s5_kv_ka";
+    const char *sock = "/tmp/vireo_s5_kv_ka.sock";
+    rm_tree(dir);
+    unlink(sock);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE;
+    cfg.sync_mode = VIREO_SYNC_BATCH;
+
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+
+    /* Insert records with extensible KV metadata (env string + port int64). */
+    const char *envs[3] = { "prod", "staging", "prod" };
+    int64_t ports[3] = { 443, 8080, 8443 };
+    for (int i = 0; i < 3; i++) {
+        vireo_kv_t kvs[2];
+        memset(kvs, 0, sizeof(kvs));
+        kvs[0].key = "env";
+        kvs[0].key_len = 3u;
+        kvs[0].type = VIREO_VAL_STRING;
+        kvs[0].data = (const uint8_t *)envs[i];
+        kvs[0].data_len = (uint32_t)strlen(envs[i]);
+
+        kvs[1].key = "port";
+        kvs[1].key_len = 4u;
+        kvs[1].type = VIREO_VAL_INT64;
+        kvs[1].i64 = ports[i];
+
+        vireo_record_t r;
+        memset(&r, 0, sizeof(r));
+        r.ts_ms = 1762400000000LL + (int64_t)i * 1000LL;
+        r.category = "audit";
+        r.level = VIREO_LOG_INFO;
+        r.event_type = 900u + (uint32_t)i;
+        r.device_id = "kv-gw";
+        r.action = "ALLOW";
+        r.message = "kv test event";
+        r.extras = kvs;
+        r.extra_count = 2u;
+        assert(vireo_insert(db, &r) == VIREO_OK);
+    }
+    assert(vireo_flush(db, 1) == VIREO_OK);
+
+    /* 1. SQL kv('key') string equality and int64 range filters (literal + bound params). */
+    vireo_sql_result_t sres;
+    assert(vireo_sql_exec(db,
+                          "SELECT * FROM audit WHERE kv('env') = 'prod' ORDER BY ts_ms ASC LIMIT 10",
+                          NULL, 0, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_ROWS && sres.rows.count == 2u);
+    assert(sres.rows.records[0].event_type == 900u);
+    assert(sres.rows.records[1].event_type == 902u);
+    vireo_sql_free_result(&sres);
+
+    vireo_sql_param_t kp[2];
+    memset(kp, 0, sizeof(kp));
+    kp[0].type = VIREO_SQL_PARAM_INT64; kp[0].i64 = 1000;
+    kp[1].type = VIREO_SQL_PARAM_INT64; kp[1].i64 = 8443;
+    assert(vireo_sql_exec(db,
+                          "SELECT * FROM audit WHERE kv('port') >= ? AND kv('port') <= ? ORDER BY ts_ms ASC",
+                          kp, 2, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_ROWS && sres.rows.count == 2u);
+    assert(sres.rows.records[0].event_type == 901u);
+    assert(sres.rows.records[1].event_type == 902u);
+    vireo_sql_free_result(&sres);
+
+    assert(vireo_sql_exec(db,
+                          "SELECT * FROM audit WHERE kv('port') = 443",
+                          NULL, 0, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_ROWS && sres.rows.count == 1u);
+    assert(sres.rows.records[0].event_type == 900u);
+    vireo_sql_free_result(&sres);
+
+    /* Multiple distinct kv(...) keys must be rejected explicitly. */
+    assert(vireo_sql_exec(db,
+                          "SELECT * FROM audit WHERE kv('env') = 'prod' AND kv('port') = 443",
+                          NULL, 0, &sres) == VIREO_ERR_UNSUPPORTED);
+
+    /* Bound kv key + value params. */
+    vireo_sql_param_t kbp[2];
+    memset(kbp, 0, sizeof(kbp));
+    kbp[0].type = VIREO_SQL_PARAM_STRING; kbp[0].str = "env";
+    kbp[1].type = VIREO_SQL_PARAM_STRING; kbp[1].str = "staging";
+    assert(vireo_sql_exec(db,
+                          "SELECT COUNT(*) FROM audit WHERE kv(?) = ?",
+                          kbp, 2, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_AGG && sres.agg.total_count == 1u);
+    vireo_sql_free_result(&sres);
+
+    /* 2. Persistent keep-alive vireo_ipc_conn across ping/query/aggregate/sql + fast stop wake-up. */
+    vireo_ipc_config_t icfg;
+    memset(&icfg, 0, sizeof(icfg));
+    icfg.socket_mode = 0600u;
+    icfg.max_clients = 4u;
+    icfg.restrict_uid = 1;
+    icfg.allowed_uid = (uint32_t)getuid();
+    icfg.max_msg_bytes = 65536u;
+
+    vireo_ipc_server *srv = NULL;
+    assert(vireo_ipc_server_start(db, sock, &icfg, &srv) == VIREO_OK);
+
+    vireo_ipc_conn *conn = NULL;
+    assert(vireo_ipc_connect(sock, 2000u, &conn) == VIREO_OK);
+    assert(conn != NULL);
+
+    char ver[32];
+    assert(vireo_ipc_conn_ping(conn, ver, sizeof(ver)) == VIREO_OK);
+    assert(strcmp(ver, vireo_version()) == 0);
+
+    vireo_query_t q;
+    memset(&q, 0, sizeof(q));
+    q.category = "audit";
+    q.kv_key = "env";
+    q.kv_has_eq_str = 1;
+    q.kv_eq_str = "prod";
+    q.limit = 10;
+    vireo_result_t qres;
+    assert(vireo_ipc_conn_query(conn, &q, &qres) == VIREO_OK);
+    assert(qres.count == 2u);
+    vireo_free_result(&qres);
+
+    vireo_agg_query_t aq;
+    memset(&aq, 0, sizeof(aq));
+    aq.filter.category = "audit";
+    aq.group_by = VIREO_GROUP_LEVEL;
+    vireo_agg_result_t ares;
+    assert(vireo_ipc_conn_aggregate(conn, &aq, &ares) == VIREO_OK);
+    assert(ares.total_count == 3u);
+    vireo_free_agg_result(&ares);
+
+    for (int i = 0; i < 5; i++) {
+        assert(vireo_ipc_conn_sql(conn,
+                                  "SELECT * FROM audit WHERE kv('port') > 1000 ORDER BY ts_ms ASC",
+                                  NULL, 0, &sres) == VIREO_OK);
+        assert(sres.kind == VIREO_SQL_RES_ROWS && sres.rows.count == 2u);
+        vireo_sql_free_result(&sres);
+    }
+
+    /* Server stop must wake up and drain idle keep-alive worker immediately (< 500 ms). */
+    uint64_t t0 = vireo_os_now_mono_ms();
+    assert(vireo_ipc_server_stop(srv) == VIREO_OK);
+    uint64_t stop_ms = vireo_os_now_mono_ms() - t0;
+    assert(stop_ms < 500u);
+
+    assert(vireo_ipc_close(conn) == VIREO_OK);
+    assert(vireo_close(db) == VIREO_OK);
+    unlink(sock);
+    rm_tree(dir);
+    printf("[PASS] SQL kv() predicates + persistent IPC keep-alive + fast shutdown wake-up (%llu ms)\n",
+           (unsigned long long)stop_ms);
+}
+
 int main(void) {
     test_version_and_errors();
     test_vireo_guard_aead();
@@ -1388,6 +1542,7 @@ int main(void) {
     test_vireo_ipc_uds();
     test_sql_subset_and_ipc_extended();
     test_ipc_concurrency_and_slow_client();
+    test_sql_kv_and_ipc_keepalive();
     test_hardening_guards();
     printf("ALL STAGE 5 TESTS PASSED\n");
     return 0;

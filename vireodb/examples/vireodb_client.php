@@ -41,11 +41,43 @@ class VireoClient
 
     private string $socketPath;
     private float $timeout;
+    private bool $keepAlive;
+    /** @var resource|null */
+    private $fp = null;
 
-    public function __construct(string $socketPath, float $timeout = 2.0)
+    public function __construct(string $socketPath, float $timeout = 2.0, bool $keepAlive = false)
     {
         $this->socketPath = $socketPath;
         $this->timeout = $timeout;
+        $this->keepAlive = $keepAlive;
+    }
+
+    public function __destruct()
+    {
+        $this->close();
+    }
+
+    public function open(): void
+    {
+        if (is_resource($this->fp)) {
+            return;
+        }
+        $fp = @stream_socket_client('unix://' . $this->socketPath, $errno, $errstr, $this->timeout);
+        if ($fp === false) {
+            throw new RuntimeException("Cannot connect to {$this->socketPath}: {$errstr} ({$errno})");
+        }
+        $sec = (int)$this->timeout;
+        $usec = (int)(($this->timeout - $sec) * 1000000);
+        stream_set_timeout($fp, $sec, $usec);
+        $this->fp = $fp;
+    }
+
+    public function close(): void
+    {
+        if (is_resource($this->fp)) {
+            fclose($this->fp);
+        }
+        $this->fp = null;
     }
 
     public function ping(): string
@@ -135,27 +167,47 @@ class VireoClient
         $crc = $len > 0 ? (crc32($body) & 0xFFFFFFFF) : 0;
         $frame = pack('VvvVV', self::MAGIC, self::VERSION, $opcode, $len, $crc) . $body;
 
-        $fp = @stream_socket_client('unix://' . $this->socketPath, $errno, $errstr, $this->timeout);
-        if ($fp === false) {
-            throw new RuntimeException("Cannot connect to {$this->socketPath}: {$errstr} ({$errno})");
-        }
-        $sec = (int)$this->timeout;
-        $usec = (int)(($this->timeout - $sec) * 1000000);
-        stream_set_timeout($fp, $sec, $usec);
+        if ($this->keepAlive) {
+            $this->open();
+            $fp = $this->fp;
+            try {
+                self::writeAll($fp, $frame);
+                $repHdr = self::readExact($fp, 16);
+                $hdr = unpack('Vmagic/vver/vop/Vlen/Vcrc', $repHdr);
+                if ($hdr['magic'] !== self::MAGIC || $hdr['ver'] !== self::VERSION) {
+                    throw new RuntimeException('Invalid VIPC response header');
+                }
+                $repBody = $hdr['len'] > 0 ? self::readExact($fp, $hdr['len']) : '';
+                if ($hdr['len'] > 0 && ((crc32($repBody) & 0xFFFFFFFF) !== $hdr['crc'])) {
+                    throw new RuntimeException('VIPC response CRC32 mismatch');
+                }
+            } catch (Throwable $e) {
+                $this->close();
+                throw $e;
+            }
+        } else {
+            $fp = @stream_socket_client('unix://' . $this->socketPath, $errno, $errstr, $this->timeout);
+            if ($fp === false) {
+                throw new RuntimeException("Cannot connect to {$this->socketPath}: {$errstr} ({$errno})");
+            }
+            $sec = (int)$this->timeout;
+            $usec = (int)(($this->timeout - $sec) * 1000000);
+            stream_set_timeout($fp, $sec, $usec);
 
-        try {
-            self::writeAll($fp, $frame);
-            $repHdr = self::readExact($fp, 16);
-            $hdr = unpack('Vmagic/vver/vop/Vlen/Vcrc', $repHdr);
-            if ($hdr['magic'] !== self::MAGIC || $hdr['ver'] !== self::VERSION) {
-                throw new RuntimeException('Invalid VIPC response header');
+            try {
+                self::writeAll($fp, $frame);
+                $repHdr = self::readExact($fp, 16);
+                $hdr = unpack('Vmagic/vver/vop/Vlen/Vcrc', $repHdr);
+                if ($hdr['magic'] !== self::MAGIC || $hdr['ver'] !== self::VERSION) {
+                    throw new RuntimeException('Invalid VIPC response header');
+                }
+                $repBody = $hdr['len'] > 0 ? self::readExact($fp, $hdr['len']) : '';
+                if ($hdr['len'] > 0 && ((crc32($repBody) & 0xFFFFFFFF) !== $hdr['crc'])) {
+                    throw new RuntimeException('VIPC response CRC32 mismatch');
+                }
+            } finally {
+                fclose($fp);
             }
-            $repBody = $hdr['len'] > 0 ? self::readExact($fp, $hdr['len']) : '';
-            if ($hdr['len'] > 0 && ((crc32($repBody) & 0xFFFFFFFF) !== $hdr['crc'])) {
-                throw new RuntimeException('VIPC response CRC32 mismatch');
-            }
-        } finally {
-            fclose($fp);
         }
 
         if (strlen($repBody) < 4) {

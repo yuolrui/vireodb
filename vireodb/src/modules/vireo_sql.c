@@ -561,6 +561,59 @@ static int parse_where_clause(sql_ctx_t *ctx, vireo_query_t *q) {
             else if (str_ieq(col->text, "user")) q->user = s;
             else if (str_ieq(col->text, "session_id")) q->session_id = s;
             else if (str_ieq(col->text, "request_id")) q->request_id = s;
+        } else if (str_ieq(col->text, "kv")) {
+            if (next_tok(ctx)->kind != TOK_LPAREN) return VIREO_ERR_INVALID_ARG;
+            const char *key = NULL;
+            int err = consume_opt_string_value(ctx, &key, 0);
+            if (err != VIREO_OK || !key || key[0] == '\0') return VIREO_ERR_INVALID_ARG;
+            if (next_tok(ctx)->kind != TOK_RPAREN) return VIREO_ERR_INVALID_ARG;
+            if (q->kv_key && strcmp(q->kv_key, key) != 0) {
+                return VIREO_ERR_UNSUPPORTED;
+            }
+            q->kv_key = key;
+
+            const sql_tok_t *op = next_tok(ctx);
+            if (op->kind != TOK_OP) return VIREO_ERR_INVALID_ARG;
+
+            const sql_tok_t *rhs = peek(ctx);
+            int rhs_is_str = (rhs->kind == TOK_STRING);
+            if (rhs->kind == TOK_PARAM && ctx->next_param < ctx->param_count) {
+                rhs_is_str = (ctx->params[ctx->next_param].type == VIREO_SQL_PARAM_STRING);
+            }
+            if (rhs_is_str) {
+                if (!tok_is_op(op, "=")) return VIREO_ERR_UNSUPPORTED;
+                const char *val = NULL;
+                err = consume_opt_string_value(ctx, &val, 0);
+                if (err != VIREO_OK) return err;
+                q->kv_has_eq_str = 1;
+                q->kv_eq_str = val;
+            } else {
+                int64_t val = 0;
+                err = consume_i64_value(ctx, &val);
+                if (err != VIREO_OK) return err;
+                if (tok_is_op(op, "=")) {
+                    q->kv_has_min_i64 = 1;
+                    q->kv_min_i64 = val;
+                    q->kv_has_max_i64 = 1;
+                    q->kv_max_i64 = val;
+                } else if (tok_is_op(op, ">=")) {
+                    q->kv_has_min_i64 = 1;
+                    q->kv_min_i64 = val;
+                } else if (tok_is_op(op, ">")) {
+                    if (val == INT64_MAX) return VIREO_ERR_INVALID_ARG;
+                    q->kv_has_min_i64 = 1;
+                    q->kv_min_i64 = val + 1;
+                } else if (tok_is_op(op, "<=")) {
+                    q->kv_has_max_i64 = 1;
+                    q->kv_max_i64 = val;
+                } else if (tok_is_op(op, "<")) {
+                    if (val == INT64_MIN) return VIREO_ERR_INVALID_ARG;
+                    q->kv_has_max_i64 = 1;
+                    q->kv_max_i64 = val - 1;
+                } else {
+                    return VIREO_ERR_UNSUPPORTED;
+                }
+            }
         } else {
             return VIREO_ERR_UNSUPPORTED;
         }

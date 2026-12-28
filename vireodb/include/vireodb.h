@@ -795,6 +795,24 @@ int vireo_ipc_client_sql(const char *socket_path,
 int vireo_ipc_client_stats(const char *socket_path, vireo_stats_t *stats);
 int vireo_ipc_client_health(const char *socket_path, vireo_health_t *health);
 
+/** Persistent keep-alive UDS IPC client connection (reuse across multiple RPCs). */
+typedef struct vireo_ipc_conn vireo_ipc_conn;
+
+int vireo_ipc_connect(const char *socket_path, uint32_t timeout_ms, vireo_ipc_conn **out_conn);
+int vireo_ipc_close(vireo_ipc_conn *conn);
+int vireo_ipc_conn_ping(vireo_ipc_conn *conn, char *out_ver, size_t ver_sz);
+int vireo_ipc_conn_query(vireo_ipc_conn *conn,
+                         const vireo_query_t *query,
+                         vireo_result_t *result);
+int vireo_ipc_conn_aggregate(vireo_ipc_conn *conn,
+                             const vireo_agg_query_t *agg,
+                             vireo_agg_result_t *result);
+int vireo_ipc_conn_sql(vireo_ipc_conn *conn,
+                       const char *sql,
+                       const vireo_sql_param_t *params,
+                       size_t param_count,
+                       vireo_sql_result_t *out);
+
 #ifdef __cplusplus
 }
 #endif

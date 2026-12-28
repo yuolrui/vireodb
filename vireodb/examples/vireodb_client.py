@@ -120,24 +120,65 @@ def _unpack_agg(buf: bytes, off: int) -> dict:
 
 
 class VireoClient:
-    def __init__(self, socket_path: str, timeout: float = 2.0):
+    def __init__(self, socket_path: str, timeout: float = 2.0, keep_alive: bool = False):
         self.socket_path = socket_path
         self.timeout = timeout
+        self.keep_alive = keep_alive
+        self._sock: socket.socket | None = None
+
+    def connect(self) -> None:
+        if self._sock is None:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(self.timeout)
+            s.connect(self.socket_path)
+            self._sock = s
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            finally:
+                self._sock = None
+
+    def __enter__(self) -> "VireoClient":
+        self.keep_alive = True
+        self.connect()
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
 
     def _rpc(self, opcode: int, body: bytes = b"") -> tuple[int, bytes]:
         crc = zlib.crc32(body) & 0xFFFFFFFF if body else 0
         hdr = struct.pack("<IHHII", VIPC_MAGIC, VIPC_VERSION, opcode, len(body), crc)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(self.timeout)
-            s.connect(self.socket_path)
-            s.sendall(hdr + body)
-            rep_hdr = _recv_exact(s, 16)
-            magic, ver, _op, rep_len, rep_crc = struct.unpack("<IHHII", rep_hdr)
-            if magic != VIPC_MAGIC or ver != VIPC_VERSION:
-                raise ValueError("invalid VIPC response header")
-            rep_body = _recv_exact(s, rep_len) if rep_len > 0 else b""
-            if rep_len > 0 and (zlib.crc32(rep_body) & 0xFFFFFFFF) != rep_crc:
-                raise ValueError("VIPC response CRC32 mismatch")
+        if self.keep_alive:
+            if self._sock is None:
+                self.connect()
+            s = self._sock
+            try:
+                s.sendall(hdr + body)
+                rep_hdr = _recv_exact(s, 16)
+                magic, ver, _op, rep_len, rep_crc = struct.unpack("<IHHII", rep_hdr)
+                if magic != VIPC_MAGIC or ver != VIPC_VERSION:
+                    raise ValueError("invalid VIPC response header")
+                rep_body = _recv_exact(s, rep_len) if rep_len > 0 else b""
+                if rep_len > 0 and (zlib.crc32(rep_body) & 0xFFFFFFFF) != rep_crc:
+                    raise ValueError("VIPC response CRC32 mismatch")
+            except Exception:
+                self.close()
+                raise
+        else:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(self.timeout)
+                s.connect(self.socket_path)
+                s.sendall(hdr + body)
+                rep_hdr = _recv_exact(s, 16)
+                magic, ver, _op, rep_len, rep_crc = struct.unpack("<IHHII", rep_hdr)
+                if magic != VIPC_MAGIC or ver != VIPC_VERSION:
+                    raise ValueError("invalid VIPC response header")
+                rep_body = _recv_exact(s, rep_len) if rep_len > 0 else b""
+                if rep_len > 0 and (zlib.crc32(rep_body) & 0xFFFFFFFF) != rep_crc:
+                    raise ValueError("VIPC response CRC32 mismatch")
         if len(rep_body) < 4:
             raise ValueError("VIPC response missing status code")
         (status,) = struct.unpack_from("<i", rep_body, 0)
@@ -238,4 +279,9 @@ if __name__ == "__main__":
     except RuntimeError:
         rejected = True
     assert rejected, "DROP TABLE must be rejected"
-    print(f"[PASS] Python VIPC client verified against vireodb {ver}")
+    with VireoClient(sys.argv[1], keep_alive=True) as kclient:
+        assert kclient.ping() == "0.3.0"
+        krows = kclient.sql("SELECT COUNT(*) FROM audit WHERE device_id = ?", ["py-gw"])
+        assert krows["total_count"] == 2
+        assert kclient.ping() == "0.3.0"
+    print(f"[PASS] Python VIPC client (short + keep-alive) verified against vireodb {ver}")
