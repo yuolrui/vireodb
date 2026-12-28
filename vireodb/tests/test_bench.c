@@ -4,6 +4,7 @@
 #include "vireo_os.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -11,6 +12,34 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+
+static int read_proc_fd_count(void) {
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    int cnt = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] != '.') cnt++;
+    }
+    closedir(d);
+    return cnt;
+}
+
+static long read_proc_rss_kb(void) {
+    FILE *fp = fopen("/proc/self/status", "r");
+    if (!fp) return -1;
+    char line[256];
+    long rss = -1;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        if (strncmp(line, "VmRSS:", 6) == 0) {
+            (void)sscanf(line + 6, "%ld", &rss);
+            break;
+        }
+    }
+    fclose(fp);
+    return rss;
+}
 
 static void rm_rf(const char *dir) {
     char cmd[256];
@@ -338,6 +367,9 @@ static void bench_concurrent_soak(const char *dir) {
     cfg.write_buffer_bytes = 64u * 1024u;
     cfg.max_memory_bytes = 8u * 1024u * 1024u;
 
+    int fd_before = read_proc_fd_count();
+    long rss_before = read_proc_rss_kb();
+
     vireo_db *db = NULL;
     assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
 
@@ -377,15 +409,20 @@ static void bench_concurrent_soak(const char *dir) {
     assert(st.memory_used_bytes <= st.memory_limit_bytes);
     assert(st.open_fds <= st.open_fd_limit);
 
-    printf("  Soak (1.5s, 1W+2R+M)    : writes=%llu queries=%llu maints=%llu errors=%d mem_peak=%zu/%zu B fds=%u/%u\n",
+    assert(vireo_close(db) == VIREO_OK);
+    int fd_after = read_proc_fd_count();
+    long rss_after = read_proc_rss_kb();
+    assert(fd_before < 0 || fd_after <= fd_before + 1);
+
+    printf("  Soak (1.5s, 1W+2R+M)    : writes=%llu queries=%llu maints=%llu errors=%d mem_peak=%zu/%zu B fds=%u/%u proc_fd=%d->%d rss_kb=%ld->%ld\n",
            (unsigned long long)atomic_load(&ctx.writes),
            (unsigned long long)atomic_load(&ctx.queries),
            (unsigned long long)atomic_load(&ctx.maints),
            atomic_load(&ctx.errors),
            st.memory_peak_bytes, st.memory_limit_bytes,
-           st.open_fds, st.open_fd_limit);
+           st.open_fds, st.open_fd_limit,
+           fd_before, fd_after, rss_before, rss_after);
 
-    assert(vireo_close(db) == VIREO_OK);
     rm_rf(dir);
 }
 
@@ -446,6 +483,129 @@ static void bench_sparse_index_pruning(const char *dir, int enable_field_index) 
     rm_rf(dir);
 }
 
+typedef struct ipc_bench_ctx {
+    const char *sock;
+    int id;
+    atomic_int stop;
+    atomic_int errors;
+    atomic_uint_fast64_t inserts;
+    atomic_uint_fast64_t selects;
+    atomic_uint_fast64_t total_us;
+} ipc_bench_ctx_t;
+
+static void *ipc_bench_worker(void *arg) {
+    ipc_bench_ctx_t *c = (ipc_bench_ctx_t *)arg;
+    char dev[32];
+    snprintf(dev, sizeof(dev), "ipc-w-%d", c->id);
+    int64_t i = 0;
+    while (!atomic_load(&c->stop)) {
+        vireo_sql_result_t sres;
+        uint64_t t0 = vireo_os_now_mono_us();
+        int err;
+        if ((i % 3) != 2) {
+            vireo_sql_param_t p[3];
+            memset(p, 0, sizeof(p));
+            p[0].type = VIREO_SQL_PARAM_INT64;  p[0].i64 = 1762300000000LL + c->id * 100000LL + i;
+            p[1].type = VIREO_SQL_PARAM_STRING; p[1].str = dev;
+            p[2].type = VIREO_SQL_PARAM_STRING; p[2].str = "ipc bench payload";
+            err = vireo_ipc_client_sql(c->sock,
+                                       "INSERT INTO audit (ts_ms, device_id, message) VALUES (?, ?, ?)",
+                                       p, 3, &sres);
+            if (err == VIREO_OK) atomic_fetch_add(&c->inserts, 1);
+        } else {
+            vireo_sql_param_t p;
+            memset(&p, 0, sizeof(p));
+            p.type = VIREO_SQL_PARAM_STRING;
+            p.str = dev;
+            err = vireo_ipc_client_sql(c->sock,
+                                       "SELECT * FROM audit WHERE device_id = ? ORDER BY ts_ms DESC LIMIT 5",
+                                       &p, 1, &sres);
+            if (err == VIREO_OK) atomic_fetch_add(&c->selects, 1);
+        }
+        uint64_t dt = vireo_os_now_mono_us() - t0;
+        atomic_fetch_add(&c->total_us, dt);
+        vireo_sql_free_result(&sres);
+        if (err != VIREO_OK) {
+            atomic_fetch_add(&c->errors, 1);
+            break;
+        }
+        i++;
+    }
+    return NULL;
+}
+
+static void bench_ipc_sql_concurrent(const char *dir, const char *sock) {
+    rm_rf(dir);
+    unlink(sock);
+
+    int fd_before = read_proc_fd_count();
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.sync_mode = VIREO_SYNC_BATCH;
+    cfg.partition_max_records = 1000;
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+
+    vireo_ipc_config_t icfg;
+    memset(&icfg, 0, sizeof(icfg));
+    icfg.socket_mode = 0600u;
+    icfg.max_clients = 8u;
+    icfg.restrict_uid = 1;
+    icfg.allowed_uid = (uint32_t)getuid();
+    icfg.max_msg_bytes = 65536u;
+
+    vireo_ipc_server *srv = NULL;
+    assert(vireo_ipc_server_start(db, sock, &icfg, &srv) == VIREO_OK);
+
+    ipc_bench_ctx_t ctxs[4];
+    pthread_t ths[4];
+    for (int i = 0; i < 4; i++) {
+        memset(&ctxs[i], 0, sizeof(ctxs[i]));
+        ctxs[i].sock = sock;
+        ctxs[i].id = i;
+        atomic_init(&ctxs[i].stop, 0);
+        atomic_init(&ctxs[i].errors, 0);
+        atomic_init(&ctxs[i].inserts, 0);
+        atomic_init(&ctxs[i].selects, 0);
+        atomic_init(&ctxs[i].total_us, 0);
+        assert(pthread_create(&ths[i], NULL, ipc_bench_worker, &ctxs[i]) == 0);
+    }
+
+    uint64_t t0 = vireo_os_now_mono_us();
+    vireo_os_sleep_ms(1000);
+    for (int i = 0; i < 4; i++) atomic_store(&ctxs[i].stop, 1);
+    for (int i = 0; i < 4; i++) pthread_join(ths[i], NULL);
+    uint64_t elapsed_us = vireo_os_now_mono_us() - t0;
+
+    uint64_t ins = 0, sel = 0, sum_us = 0;
+    int errs = 0;
+    for (int i = 0; i < 4; i++) {
+        ins += atomic_load(&ctxs[i].inserts);
+        sel += atomic_load(&ctxs[i].selects);
+        sum_us += atomic_load(&ctxs[i].total_us);
+        errs += atomic_load(&ctxs[i].errors);
+    }
+    assert(errs == 0);
+    uint64_t total_ops = ins + sel;
+    double sec = (double)elapsed_us / 1e6;
+
+    assert(vireo_ipc_server_stop(srv) == VIREO_OK);
+    assert(vireo_close(db) == VIREO_OK);
+    int fd_after = read_proc_fd_count();
+    assert(fd_before < 0 || fd_after <= fd_before + 1);
+
+    printf("  IPC SQL (1.0s, 4W mix)  : %.0f ops/s (ins=%llu sel=%llu avg=%.1f us errors=%d proc_fd=%d->%d)\n",
+           sec > 0.0 ? (double)total_ops / sec : 0.0,
+           (unsigned long long)ins,
+           (unsigned long long)sel,
+           total_ops > 0 ? (double)sum_us / (double)total_ops : 0.0,
+           errs, fd_before, fd_after);
+
+    unlink(sock);
+    rm_rf(dir);
+}
+
 int main(void) {
     printf("VireoDB %s Benchmark & Soak Suite:\n", vireo_version());
 
@@ -466,6 +626,9 @@ int main(void) {
 
     /* 4. Concurrent writer + readers + maintenance soak check */
     bench_concurrent_soak("/tmp/vireo_bench_soak");
+
+    /* 5. Concurrent AF_UNIX IPC SQL throughput check */
+    bench_ipc_sql_concurrent("/tmp/vireo_bench_ipc", "/tmp/vireo_bench_ipc.sock");
 
     printf("Benchmark suite completed successfully.\n");
     return 0;

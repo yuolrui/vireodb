@@ -1,0 +1,26 @@
+[Unit]
+Description=VireoDB Local AF_UNIX Storage Service
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/vireoctl --socket-mode 0600 serve /var/lib/vireodb /run/vireodb/vireodb.sock
+RuntimeDirectory=vireodb
+RuntimeDirectoryMode=0700
+StateDirectory=vireodb
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+# Hardening: VireoDB uses AF_UNIX only and requires no network access.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/vireodb /run/vireodb
+
+[Install]
+WantedBy=multi-user.target

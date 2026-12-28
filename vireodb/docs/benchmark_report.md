@@ -48,19 +48,28 @@
 
 ### 2.4 并发压测（Soak：1.5s，1 写线程 + 2 读线程 + 定时维护）
 
-| 写入条数 | 查询次数 | 维护轮次 | 错误数 | 峰值内存 / 上限 | 打开 FD / 上限 |
+| 写入条数 | 查询次数 | 维护轮次 | 错误数 | 峰值内存 / 上限 | 打开 FD / 上限 | 进程 FD（前后） | 进程 RSS（前后） |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 7,216 | 861 | 10 | **0** | 1,422,772 / 8,388,608 B | 1 / 32 | `4 -> 4` | `6,016 -> 7,832 KiB` |
+
+内存占用与文件描述符均严格受控于配置上限，结束后进程级 FD 完整回收。
+
+### 2.5 并发 `AF_UNIX` IPC 参数化 SQL 吞吐（1.0s，4 客户端线程，2:1 `INSERT`/`SELECT` 短连接）
+
+| 总吞吐 (ops/s) | 写入次数 | 查询次数 | 平均耗时 (us) | 错误数 | 进程 FD（前后） |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 7,232 | 865 | 10 | **0** | 1,422,821 / 8,388,608 B | 1 / 32 |
+| **2,891** | 1,934 | 964 | 1,381.9 | **0** | `4 -> 4` |
 
-内存占用与文件描述符均严格受控于配置上限。
+> 说明：每次请求均包含新建 `AF_UNIX` 连接、CRC32 帧编解码、`SO_PEERCRED` 校验与参数化 SQL 解析执行，无任何句柄泄漏。
 
-## 3. 回归测试矩阵结果
+## 3. 回归测试矩阵与安装链路结果
 
 | 测试套件 | 普通构建 (`-O2`) | ASan + UBSan (`-O1 -g`) | 覆盖范围 |
 | --- | :---: | :---: | --- |
-| `test_unit` | PASS | PASS | CRC32/SHA-256、记录编解码（含 CRC 优先于版本校验）、内存硬上限与防溢出 LRU 缓存、LZ77 往返、路径安全与布隆过滤、索引加载校验与原子 `.bak` |
+| `test_unit` | PASS | PASS | CRC32/SHA-256、记录编解码（含 CRC 优先于版本校验）、内存硬上限与防溢出 LRU 缓存、LZ77 往返、路径安全与布隆过滤、索引加载校验、原子 `.bak`、轮转自日志 |
 | `test_integration` | PASS | PASS | 增删查改/聚合/游标/最近查询、分区滚动/归档/索引重建/删除、多线程并发与多进程 `fcntl` 锁、内置后台自动刷盘/定时维护与暂停恢复 |
 | `test_fault_injection` | PASS | PASS | 损坏块尾部隔离与 WAL 重放、`meta.json`/manifest `.bak` 回退、损坏索引降级、磁盘满/删除中断/时钟回拨/OOM、批次哈希链回滚、WAL 重放链尾连续性、并发归档校验与维护、真实子进程 `SIGKILL` 断电恢复与 `EMFILE` 句柄耗尽保护 |
-| `test_stage5` | PASS | PASS | 版本与错误码、VireoGuard AEAD、透明加密库、原子密钥轮换与 `.vza` 篡改检出、密钥轮换崩溃前滚日志（`manifest/rekey.journal`）、并发归档读与无 manifest 抢救模式、VireoSync（含签名 v2、已归档去重与只读快速失败）、升级检查与元数据快照、VireoIPC `AF_UNIX` + `SO_PEERCRED`、硬边界回归（归档 CRC 顺序、WAL 严格文件名与 `.tmp` 忽略、嵌套符号链接 `backup`/`backup_metadata`/`migrate_db` 拒绝、IPC 边界、manifest `.tmp`/版本校验与繁忙分区归档拒绝） |
+| `test_stage5` | PASS | PASS | 版本与错误码、VireoGuard AEAD、透明加密库、原子密钥轮换与 `.vza` 篡改检出、密钥轮换崩溃前滚日志（`manifest/rekey.journal`）、并发归档读与无 manifest 抢救模式、VireoSync（含签名 v2、已归档去重与只读快速失败）、升级检查与元数据快照、VireoIPC `AF_UNIX` + `SO_PEERCRED`、轻量参数化 SQL 子集与扩展 IPC（查询/聚合/SQL）、IPC 并发工作线程（慢连接隔离 + `max_clients` 限流拒绝）、硬边界回归 |
 
-全部构建与测试在 `-std=c11 -Wall -Wextra -Werror -Wpedantic` 下零警告通过。
+- **`make install DESTDIR=...` 打包校验**：`vireodb.h`、`libvireodb.a`（289,304 B）、`libvireodb.so`（210,160 B）、`vireoctl`（219,152 B）与 `vireodb.pc` 安装权限正常；独立程序 `examples/basic_usage.c` 分别针对安装后的静态库与动态库以 `-std=c11 -O2 -Wall -Wextra -Werror -Wpedantic` 编译运行通过。
+- 全部构建与测试在 `-std=c11 -Wall -Wextra -Werror -Wpedantic` 下零警告通过。
