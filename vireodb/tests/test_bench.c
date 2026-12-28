@@ -389,6 +389,63 @@ static void bench_concurrent_soak(const char *dir) {
     rm_rf(dir);
 }
 
+static void bench_sparse_index_pruning(const char *dir, int enable_field_index) {
+    rm_rf(dir);
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.sync_mode = VIREO_SYNC_BATCH;
+    cfg.partition_max_records = 500;
+    cfg.write_buffer_bytes = 64u * 1024u;
+    cfg.enable_field_index = enable_field_index;
+
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+
+    char devs[16][16];
+    for (int i = 0; i < 16; i++) snprintf(devs[i], sizeof(devs[i]), "fw-%02d", i);
+    const char *msg = "sparse index audit log entry; proto=TCP dst_port=443 action=ALLOW";
+    int64_t base_ts = 1760000000000LL;
+    const size_t total = 10000;
+
+    vireo_record_t batch[250];
+    size_t idx = 0;
+    while (idx < total) {
+        size_t n = (total - idx) < 250 ? (total - idx) : 250;
+        for (size_t i = 0; i < n; i++) {
+            fill_audit_rec(&batch[i], idx + i, base_ts, devs, msg);
+            if ((idx + i) >= 3500 && (idx + i) < 3505) {
+                batch[i].device_id = "rare-vip";
+            }
+        }
+        size_t ok = 0;
+        assert(vireo_insert_batch(db, batch, n, NULL, &ok) == VIREO_OK && ok == n);
+        idx += n;
+    }
+    assert(vireo_flush(db, 1) == VIREO_OK);
+
+    vireo_query_t q;
+    memset(&q, 0, sizeof(q));
+    q.category = "audit";
+    q.device_id = "rare-vip";
+    q.limit = 50;
+
+    uint64_t t0 = vireo_os_now_mono_us();
+    vireo_result_t res;
+    assert(vireo_query(db, &q, &res) == VIREO_OK);
+    uint64_t t1 = vireo_os_now_mono_us();
+    assert(res.count == 5);
+    printf("  Sparse query (%s) : %.2f ms (matched=%zu scanned=%llu pruned=%llu)\n",
+           enable_field_index ? "idx=1" : "idx=0",
+           (double)(t1 - t0) / 1e3,
+           res.count,
+           (unsigned long long)res.scanned_records,
+           (unsigned long long)res.pruned_partitions);
+    vireo_free_result(&res);
+
+    assert(vireo_close(db) == VIREO_OK);
+    rm_rf(dir);
+}
+
 int main(void) {
     printf("VireoDB %s Benchmark & Soak Suite:\n", vireo_version());
 
@@ -401,9 +458,11 @@ int main(void) {
     bench_batch_and_queries("/tmp/vireo_bench_plain", 0, 1, 10000, base_ts, 2000, 1);
     bench_batch_and_queries("/tmp/vireo_bench_enc",   1, 1, 10000, base_ts, 2000, 1);
 
-    /* 3. Indexed vs unindexed scan comparison (same 10,000-record partitioned dataset) */
+    /* 3. Indexed vs unindexed scan comparison (uniform + sparse rare device) */
     bench_batch_and_queries("/tmp/vireo_bench_idx1", 0, 1, 10000, base_ts, 2000, 0);
     bench_batch_and_queries("/tmp/vireo_bench_idx0", 0, 0, 10000, base_ts, 2000, 0);
+    bench_sparse_index_pruning("/tmp/vireo_bench_sp1", 1);
+    bench_sparse_index_pruning("/tmp/vireo_bench_sp0", 0);
 
     /* 4. Concurrent writer + readers + maintenance soak check */
     bench_concurrent_soak("/tmp/vireo_bench_soak");

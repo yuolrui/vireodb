@@ -6,9 +6,12 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static void rm_rf(const char *path) {
@@ -350,6 +353,146 @@ static void test_concurrent_verify_archived_and_maintenance(void) {
     printf("[PASS] test_concurrent_verify_archived_and_maintenance\n");
 }
 
+static void test_sigkill_crash_recovery(void) {
+    const char *dir = "/tmp/vireo_fi_sigkill";
+    rm_rf(dir);
+
+    int fds[2];
+    assert(pipe(fds) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(fds[0]);
+        vireo_config_t cfg;
+        vireo_config_init(&cfg);
+        cfg.sync_mode = VIREO_SYNC_FULL;
+        cfg.open_flags = VIREO_OPEN_CREATE | VIREO_OPEN_HASH_CHAIN;
+        cfg.partition_max_records = 10u;
+        vireo_db *db = NULL;
+        if (vireo_open(dir, &cfg, &db) != VIREO_OK) _exit(2);
+        for (int i = 0; i < 20; i++) {
+            vireo_record_t r;
+            memset(&r, 0, sizeof(r));
+            r.category = "audit";
+            r.ts_ms = 1760000400000LL + i * 1000;
+            r.level = VIREO_LOG_INFO;
+            r.event_type = 600u;
+            r.device_id = "sigkill-dev";
+            r.message = "committed before sigkill";
+            if (vireo_insert(db, &r) != VIREO_OK) _exit(3);
+        }
+        if (vireo_flush(db, 1) != VIREO_OK) _exit(4);
+        char ready = 'R';
+        ssize_t wn = write(fds[1], &ready, 1);
+        (void)wn;
+        close(fds[1]);
+        /* Keep appending until abruptly killed with SIGKILL (no vireo_close). */
+        for (int i = 20; ; i++) {
+            vireo_record_t r;
+            memset(&r, 0, sizeof(r));
+            r.category = "audit";
+            r.ts_ms = 1760000400000LL + i * 1000;
+            r.level = VIREO_LOG_INFO;
+            r.event_type = 601u;
+            r.device_id = "sigkill-dev";
+            r.message = "inflight write";
+            (void)vireo_insert(db, &r);
+        }
+    }
+
+    close(fds[1]);
+    char ready = 0;
+    assert(read(fds[0], &ready, 1) == 1 && ready == 'R');
+    close(fds[0]);
+    vireo_os_sleep_ms(5); /* allow some in-flight writes before hard kill */
+    assert(kill(pid, SIGKILL) == 0);
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGKILL);
+
+    /* Reopen and verify all 20 confirmed records survived and hash chain is intact. */
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_HASH_CHAIN;
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+
+    vireo_query_t q;
+    memset(&q, 0, sizeof(q));
+    q.category = "audit";
+    q.limit = 10000u;
+    vireo_result_t res;
+    assert(vireo_query(db, &q, &res) == VIREO_OK);
+    assert(res.count >= 20u && res.skipped_corrupt == 0u);
+    vireo_free_result(&res);
+
+    uint64_t checked = 0, bad = 0;
+    assert(vireo_verify_integrity(db, 0, &checked, &bad) == VIREO_OK);
+    assert(checked >= 20u && bad == 0u);
+
+    assert(vireo_close(db) == VIREO_OK);
+    rm_rf(dir);
+    printf("[PASS] test_sigkill_crash_recovery (recovered=%llu)\n", (unsigned long long)checked);
+}
+
+static void test_fd_exhaustion_graceful(void) {
+    const char *dir = "/tmp/vireo_fi_emfile";
+    const char *dir2 = "/tmp/vireo_fi_emfile2";
+    rm_rf(dir);
+    rm_rf(dir2);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.sync_mode = VIREO_SYNC_FULL;
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+    for (int i = 0; i < 3; i++) {
+        insert_sample(db, 1760000500000LL + i * 1000, "survives emfile");
+    }
+    assert(vireo_close(db) == VIREO_OK);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_NOFILE, &rl) != 0) _exit(2);
+        rlim_t target = rl.rlim_cur > 64u ? 64u : rl.rlim_cur;
+        rl.rlim_cur = target;
+        if (setrlimit(RLIMIT_NOFILE, &rl) != 0) _exit(3);
+
+        int dummies[128];
+        int ndum = 0;
+        while (ndum < 128) {
+            int fd = open("/dev/null", O_RDONLY);
+            if (fd < 0) break;
+            dummies[ndum++] = fd;
+        }
+        vireo_db *db2 = NULL;
+        vireo_config_t c2;
+        vireo_config_init(&c2);
+        int oerr = vireo_open(dir2, &c2, &db2);
+        for (int i = 0; i < ndum; i++) close(dummies[i]);
+        if (oerr != VIREO_ERR_LIMIT_REACHED) _exit(4);
+        _exit(0);
+    }
+
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+    vireo_result_t res;
+    assert(vireo_query_recent(db, "audit", 10, &res) == VIREO_OK);
+    assert(res.count == 3u);
+    vireo_free_result(&res);
+    assert(vireo_close(db) == VIREO_OK);
+
+    rm_rf(dir);
+    rm_rf(dir2);
+    printf("[PASS] test_fd_exhaustion_graceful (EMFILE -> VIREO_ERR_LIMIT_REACHED)\n");
+}
+
 int main(void) {
     test_corrupt_tail_and_wal_recovery();
     test_manifest_backup_and_corrupt_index_fallback();
@@ -357,6 +500,8 @@ int main(void) {
     test_batch_hash_chain_rollback();
     test_wal_replay_hash_chain_continuity();
     test_concurrent_verify_archived_and_maintenance();
+    test_sigkill_crash_recovery();
+    test_fd_exhaustion_graceful();
     printf("All fault injection tests passed.\n");
     return 0;
 }
