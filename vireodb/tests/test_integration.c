@@ -342,10 +342,74 @@ static void test_multithread_and_multiproc_lock(void) {
     printf("[PASS] test_multithread_and_multiproc_lock\n");
 }
 
+static void test_bg_scheduler(void) {
+    const char *dir = "/tmp/vireo_it_bg";
+    rm_rf(dir);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE;
+    cfg.sync_mode = VIREO_SYNC_BATCH;
+    cfg.flush_interval_ms = 30u;
+    cfg.bg_maint_interval_ms = 40u;
+    cfg.bg_auto_flush = 1;
+
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+
+    vireo_record_t r;
+    memset(&r, 0, sizeof(r));
+    r.category = "audit";
+    r.level = VIREO_LOG_INFO;
+    r.event_type = 9001u;
+    r.device_id = "bg-node";
+    r.message = "auto-flush-me";
+    assert(vireo_insert(db, &r) == VIREO_OK);
+
+    /* Wait without calling vireo_flush() or vireo_run_maintenance() manually. */
+    struct timespec nap = {0, 260000000L}; /* 260 ms */
+    nanosleep(&nap, NULL);
+
+    vireo_stats_t st;
+    assert(vireo_get_stats(db, &st) == VIREO_OK);
+    assert(st.batch_commits >= 1u);
+    assert(st.maint_runs >= 1u);
+
+    /* Pause background worker, let any in-flight tick settle, then ensure maint_runs stops advancing. */
+    assert(vireo_set_bg_paused(db, 1) == VIREO_OK);
+    int paused = 0;
+    assert(vireo_get_bg_paused(db, &paused) == VIREO_OK && paused == 1);
+    struct timespec settle = {0, 50000000L}; /* 50 ms */
+    nanosleep(&settle, NULL);
+    assert(vireo_get_stats(db, &st) == VIREO_OK);
+    uint64_t runs_paused = st.maint_runs;
+    struct timespec wait_paused = {0, 140000000L}; /* 140 ms */
+    nanosleep(&wait_paused, NULL);
+    assert(vireo_get_stats(db, &st) == VIREO_OK);
+    assert(st.maint_runs == runs_paused);
+
+    /* Resume and verify maintenance runs advance again. */
+    assert(vireo_set_bg_paused(db, 0) == VIREO_OK);
+    assert(vireo_get_bg_paused(db, &paused) == VIREO_OK && paused == 0);
+    nanosleep(&wait_paused, NULL);
+    assert(vireo_get_stats(db, &st) == VIREO_OK);
+    assert(st.maint_runs > runs_paused);
+
+    vireo_result_t res;
+    assert(vireo_query_recent(db, "audit", 5, &res) == VIREO_OK);
+    assert(res.count == 1u);
+    vireo_free_result(&res);
+
+    assert(vireo_close(db) == VIREO_OK);
+    rm_rf(dir);
+    printf("[PASS] test_bg_scheduler\n");
+}
+
 int main(void) {
     test_crud_query_agg_cursor_recent();
     test_roll_archive_index_rebuild_delete();
     test_multithread_and_multiproc_lock();
+    test_bg_scheduler();
     printf("All integration tests passed.\n");
     return 0;
 }

@@ -690,6 +690,147 @@ static int replay_wal_records(vireo_db *db, const vireo_wal_record_t *recs, size
 
 static int recover_rekey_journal(vireo_db *db);
 
+static void *bg_worker_main(void *arg) {
+    vireo_db *db = (vireo_db *)arg;
+    uint64_t last_maint_ms = vireo_os_now_mono_ms();
+
+    uint64_t flush_tick = db->cfg.flush_interval_ms / 2u;
+    if (flush_tick < 10u) flush_tick = 10u;
+    if (flush_tick > 200u) flush_tick = 200u;
+
+    uint64_t tick_ms = 200u;
+    if (db->cfg.bg_maint_interval_ms > 0) {
+        tick_ms = db->cfg.bg_maint_interval_ms;
+        if (tick_ms < 10u) tick_ms = 10u;
+        if (db->cfg.bg_auto_flush && flush_tick < tick_ms) tick_ms = flush_tick;
+    } else if (db->cfg.bg_auto_flush) {
+        tick_ms = flush_tick;
+    }
+
+    for (;;) {
+        struct timespec ts;
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+            uint64_t add_ns = (uint64_t)ts.tv_nsec + (tick_ms % 1000u) * 1000000u;
+            ts.tv_sec += (time_t)(tick_ms / 1000u + add_ns / 1000000000u);
+            ts.tv_nsec = (long)(add_ns % 1000000000u);
+        } else {
+            ts.tv_sec = 0;
+            ts.tv_nsec = 0;
+        }
+
+        pthread_mutex_lock(&db->bg_mu);
+        if (!db->bg_stop && ts.tv_sec != 0) {
+            (void)pthread_cond_timedwait(&db->bg_cv, &db->bg_mu, &ts);
+        }
+        int should_stop = db->bg_stop;
+        int is_paused = db->bg_paused;
+        pthread_mutex_unlock(&db->bg_mu);
+
+        if (should_stop) break;
+        if (is_paused || db->read_only) continue;
+
+        uint64_t now_ms = vireo_os_now_mono_ms();
+
+        if (db->cfg.bg_auto_flush) {
+            if (pthread_mutex_trylock(&db->write_mu) == 0) {
+                int need_flush = 0;
+                for (size_t i = 0; i < db->wbuf_count; i++) {
+                    if (db->wbufs[i].count > 0 &&
+                        now_ms >= db->wbufs[i].last_flush_ms &&
+                        (now_ms - db->wbufs[i].last_flush_ms) >= db->cfg.flush_interval_ms) {
+                        need_flush = 1;
+                        break;
+                    }
+                }
+                if (need_flush) {
+                    (void)vireo_db_flush_locked(db, db->cfg.sync_mode != VIREO_SYNC_BUFFER);
+                }
+                pthread_mutex_unlock(&db->write_mu);
+            }
+        }
+
+        if (db->cfg.bg_maint_interval_ms > 0) {
+            uint64_t maint_interval = db->cfg.bg_maint_interval_ms;
+            if (maint_interval < 10u) maint_interval = 10u;
+            if (now_ms >= last_maint_ms && (now_ms - last_maint_ms) >= maint_interval) {
+                (void)vireo_internal_run_maintenance(db);
+                last_maint_ms = vireo_os_now_mono_ms();
+            }
+        }
+    }
+    return NULL;
+}
+
+static int bg_worker_start(vireo_db *db) {
+    if (db->read_only || (db->cfg.bg_maint_interval_ms == 0 && !db->cfg.bg_auto_flush)) {
+        return VIREO_OK;
+    }
+    if (pthread_mutex_init(&db->bg_mu, NULL) != 0) {
+        return VIREO_ERR_INTERNAL;
+    }
+    pthread_condattr_t cattr;
+    if (pthread_condattr_init(&cattr) != 0) {
+        pthread_mutex_destroy(&db->bg_mu);
+        return VIREO_ERR_INTERNAL;
+    }
+    (void)pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    if (pthread_cond_init(&db->bg_cv, &cattr) != 0) {
+        pthread_condattr_destroy(&cattr);
+        pthread_mutex_destroy(&db->bg_mu);
+        return VIREO_ERR_INTERNAL;
+    }
+    pthread_condattr_destroy(&cattr);
+    db->bg_sync_init = 1;
+    db->bg_stop = 0;
+    db->bg_paused = 0;
+    if (pthread_create(&db->bg_thread, NULL, bg_worker_main, db) != 0) {
+        pthread_cond_destroy(&db->bg_cv);
+        pthread_mutex_destroy(&db->bg_mu);
+        db->bg_sync_init = 0;
+        return VIREO_ERR_INTERNAL;
+    }
+    db->bg_started = 1;
+    return VIREO_OK;
+}
+
+static void bg_worker_stop(vireo_db *db) {
+    if (db->bg_started) {
+        pthread_mutex_lock(&db->bg_mu);
+        db->bg_stop = 1;
+        pthread_cond_broadcast(&db->bg_cv);
+        pthread_mutex_unlock(&db->bg_mu);
+        (void)pthread_join(db->bg_thread, NULL);
+        db->bg_started = 0;
+    }
+    if (db->bg_sync_init) {
+        pthread_cond_destroy(&db->bg_cv);
+        pthread_mutex_destroy(&db->bg_mu);
+        db->bg_sync_init = 0;
+    }
+}
+
+int vireo_internal_set_bg_paused(vireo_db *db, int paused) {
+    if (!db) return VIREO_ERR_INVALID_ARG;
+    if (!db->bg_sync_init) return VIREO_OK;
+    pthread_mutex_lock(&db->bg_mu);
+    db->bg_paused = paused ? 1 : 0;
+    pthread_cond_broadcast(&db->bg_cv);
+    pthread_mutex_unlock(&db->bg_mu);
+    return VIREO_OK;
+}
+
+int vireo_internal_get_bg_paused(vireo_db *db, int *out_paused) {
+    if (!db || !out_paused) return VIREO_ERR_INVALID_ARG;
+    if (!db->bg_sync_init) {
+        *out_paused = 0;
+        return VIREO_OK;
+    }
+    pthread_mutex_lock(&db->bg_mu);
+    *out_paused = db->bg_paused;
+    pthread_mutex_unlock(&db->bg_mu);
+    return VIREO_OK;
+}
+
 int vireo_internal_open(const char *path, const vireo_config_t *config, vireo_db **db_out) {
     if (!path || !db_out) return VIREO_ERR_INVALID_ARG;
     *db_out = NULL;
@@ -1081,10 +1222,14 @@ int vireo_internal_open(const char *path, const vireo_config_t *config, vireo_db
         (void)vireo_db_save_manifest_idx_locked(db);
     }
 
+    err = bg_worker_start(db);
+    if (err != VIREO_OK) goto fail;
+
     *db_out = db;
     return VIREO_OK;
 
 fail:
+    bg_worker_stop(db);
     vireo_wal_close(&db->wal);
     vireo_os_lock_release(&db->flock);
     for (size_t i = 0; i < db->part_count; i++) {
@@ -1106,6 +1251,7 @@ fail:
 
 int vireo_internal_close(vireo_db *db) {
     if (!db) return VIREO_OK;
+    bg_worker_stop(db);
     int flush_err = VIREO_OK;
     if (!db->read_only) {
         pthread_mutex_lock(&db->write_mu);

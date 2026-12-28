@@ -178,6 +178,10 @@ typedef struct vireo_config {
     /* Optional VireoGuard static encryption key (never persisted to disk or logs) */
     int has_encryption_key;
     vireo_key_t encryption_key;
+
+    /* Optional built-in background worker (0/0 = disabled, manual calls only) */
+    uint32_t bg_maint_interval_ms;       /* vireo.bg_maint_interval_ms (default 0) */
+    int bg_auto_flush;                   /* vireo.bg_auto_flush (default 0) */
 } vireo_config_t;
 
 /* Extensible key-value value types */
@@ -545,6 +549,10 @@ int vireo_rebuild_index(vireo_db *db, uint64_t partition_id);
  * Respects maint_max_io_bytes, maint_max_partitions, and maint_max_duration_ms.
  */
 int vireo_run_maintenance(vireo_db *db);
+
+/** Pause or resume the optional built-in background maintenance/flush thread. */
+int vireo_set_bg_paused(vireo_db *db, int paused);
+int vireo_get_bg_paused(vireo_db *db, int *out_paused);
 
 /** Verify SHA-256 audit hash chain integrity for a partition (or 0 for all). */
 int vireo_verify_integrity(vireo_db *db, uint64_t partition_id, uint64_t *checked, uint64_t *bad);

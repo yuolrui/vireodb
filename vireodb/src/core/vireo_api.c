@@ -226,6 +226,14 @@ int vireo_run_maintenance(vireo_db *db) {
     return vireo_internal_run_maintenance(db);
 }
 
+int vireo_set_bg_paused(vireo_db *db, int paused) {
+    return vireo_internal_set_bg_paused(db, paused);
+}
+
+int vireo_get_bg_paused(vireo_db *db, int *out_paused) {
+    return vireo_internal_get_bg_paused(db, out_paused);
+}
+
 int vireo_verify_integrity(vireo_db *db, uint64_t partition_id, uint64_t *checked, uint64_t *bad) {
     return vireo_internal_verify_integrity(db, partition_id, checked, bad);
 }
