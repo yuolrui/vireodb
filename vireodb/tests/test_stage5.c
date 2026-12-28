@@ -1258,6 +1258,124 @@ static void test_sql_subset_and_ipc_extended(void) {
     printf("[PASS] Lightweight parameterized SQL subset + extended AF_UNIX IPC (query, aggregate, SQL)\n");
 }
 
+typedef struct {
+    const char *sock;
+    int worker_id;
+    int ok;
+} ipc_conc_ctx_t;
+
+static void *ipc_conc_worker_fn(void *arg) {
+    ipc_conc_ctx_t *c = (ipc_conc_ctx_t *)arg;
+    c->ok = 1;
+    for (int i = 0; i < 8; i++) {
+        char dev[32];
+        snprintf(dev, sizeof(dev), "w-%d", c->worker_id);
+        vireo_sql_param_t p[3];
+        memset(p, 0, sizeof(p));
+        p[0].type = VIREO_SQL_PARAM_INT64;  p[0].i64 = 1762200000000LL + c->worker_id * 100 + i;
+        p[1].type = VIREO_SQL_PARAM_STRING; p[1].str = dev;
+        p[2].type = VIREO_SQL_PARAM_STRING; p[2].str = "conc ipc msg";
+        vireo_sql_result_t sres;
+        if (vireo_ipc_client_sql(c->sock,
+                                 "INSERT INTO audit (ts_ms, device_id, message) VALUES (?, ?, ?)",
+                                 p, 3, &sres) != VIREO_OK ||
+            sres.kind != VIREO_SQL_RES_INSERT) {
+            c->ok = 0;
+            vireo_sql_free_result(&sres);
+            return NULL;
+        }
+        vireo_sql_free_result(&sres);
+    }
+    return NULL;
+}
+
+static int open_raw_unix_conn(const char *sock_path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void test_ipc_concurrency_and_slow_client(void) {
+    const char *dir = "/tmp/vireo_s5_ipc_conc";
+    const char *sock = "/tmp/vireo_s5_ipc_conc.sock";
+    rm_tree(dir);
+    unlink(sock);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE;
+    cfg.sync_mode = VIREO_SYNC_BATCH;
+
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+
+    /* 1. Slow idle client must not block fast ping; max_clients=2 sheds 3rd client with LOCK_BUSY. */
+    vireo_ipc_config_t icfg;
+    memset(&icfg, 0, sizeof(icfg));
+    icfg.socket_mode = 0600u;
+    icfg.max_clients = 2u;
+    icfg.restrict_uid = 1;
+    icfg.allowed_uid = (uint32_t)getuid();
+    icfg.max_msg_bytes = 65536u;
+
+    vireo_ipc_server *srv = NULL;
+    assert(vireo_ipc_server_start(db, sock, &icfg, &srv) == VIREO_OK);
+
+    int slow1 = open_raw_unix_conn(sock);
+    assert(slow1 >= 0);
+    vireo_os_sleep_ms(30);
+
+    uint64_t t0 = vireo_os_now_mono_ms();
+    char ver[32];
+    assert(vireo_ipc_client_ping(sock, ver, sizeof(ver)) == VIREO_OK);
+    uint64_t dt = vireo_os_now_mono_ms() - t0;
+    assert(dt < 500u); /* must complete immediately without waiting for slow1's 2s timeout */
+
+    int slow2 = open_raw_unix_conn(sock);
+    assert(slow2 >= 0);
+    vireo_os_sleep_ms(30);
+    /* Both slots occupied -> 3rd client is immediately shed with VIREO_ERR_LOCK_BUSY. */
+    assert(vireo_ipc_client_ping(sock, ver, sizeof(ver)) == VIREO_ERR_LOCK_BUSY);
+
+    close(slow1);
+    close(slow2);
+    assert(vireo_ipc_server_stop(srv) == VIREO_OK);
+
+    /* 2. Concurrent multi-client SQL inserts with max_clients=8. */
+    icfg.max_clients = 8u;
+    assert(vireo_ipc_server_start(db, sock, &icfg, &srv) == VIREO_OK);
+    pthread_t ths[4];
+    ipc_conc_ctx_t ctxs[4];
+    for (int i = 0; i < 4; i++) {
+        ctxs[i].sock = sock;
+        ctxs[i].worker_id = i;
+        ctxs[i].ok = 0;
+        assert(pthread_create(&ths[i], NULL, ipc_conc_worker_fn, &ctxs[i]) == 0);
+    }
+    for (int i = 0; i < 4; i++) {
+        pthread_join(ths[i], NULL);
+        assert(ctxs[i].ok == 1);
+    }
+    vireo_sql_result_t sres;
+    assert(vireo_ipc_client_sql(sock, "SELECT COUNT(*) FROM audit", NULL, 0, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_AGG && sres.agg.total_count == 32u);
+    vireo_sql_free_result(&sres);
+
+    assert(vireo_ipc_server_stop(srv) == VIREO_OK);
+    assert(vireo_close(db) == VIREO_OK);
+    unlink(sock);
+    rm_tree(dir);
+    printf("[PASS] VireoIPC bounded concurrent workers (slow-client isolation + max_clients shedding + 4x8 SQL inserts)\n");
+}
+
 int main(void) {
     test_version_and_errors();
     test_vireo_guard_aead();
@@ -1269,6 +1387,7 @@ int main(void) {
     test_signed_sync_migrate_and_archive_guard();
     test_vireo_ipc_uds();
     test_sql_subset_and_ipc_extended();
+    test_ipc_concurrency_and_slow_client();
     test_hardening_guards();
     printf("ALL STAGE 5 TESTS PASSED\n");
     return 0;

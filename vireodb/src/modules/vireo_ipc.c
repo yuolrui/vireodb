@@ -50,10 +50,19 @@ struct vireo_ipc_server {
     vireo_ipc_config_t cfg;
     int listen_fd;
     int wake_fds[2];
-    volatile int stop_flag;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int sync_init;
+    uint32_t active_clients;
+    int stop_flag;
     pthread_t thread;
     int started;
 };
+
+typedef struct ipc_conn_arg {
+    vireo_ipc_server *srv;
+    int cfd;
+} ipc_conn_arg_t;
 
 static int write_exact(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
@@ -918,6 +927,35 @@ static void handle_client(vireo_ipc_server *srv, int cfd) {
     free(body);
 }
 
+static int ipc_is_stopping(vireo_ipc_server *srv) {
+    pthread_mutex_lock(&srv->mu);
+    int stopping = srv->stop_flag;
+    pthread_mutex_unlock(&srv->mu);
+    return stopping;
+}
+
+static void *ipc_conn_worker(void *arg) {
+    ipc_conn_arg_t *carg = (ipc_conn_arg_t *)arg;
+    vireo_ipc_server *srv = carg->srv;
+    int cfd = carg->cfd;
+    free(carg);
+
+    struct timeval tv;
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    handle_client(srv, cfd);
+    close(cfd);
+
+    pthread_mutex_lock(&srv->mu);
+    if (srv->active_clients > 0) srv->active_clients--;
+    if (srv->active_clients == 0) pthread_cond_signal(&srv->cv);
+    pthread_mutex_unlock(&srv->mu);
+    return NULL;
+}
+
 static void *ipc_worker(void *arg) {
     vireo_ipc_server *srv = (vireo_ipc_server *)arg;
     struct pollfd pfds[2];
@@ -926,7 +964,7 @@ static void *ipc_worker(void *arg) {
     pfds[1].fd = srv->wake_fds[0];
     pfds[1].events = POLLIN;
 
-    while (!srv->stop_flag) {
+    while (!ipc_is_stopping(srv)) {
         int rc = poll(pfds, 2, 250);
         if (rc < 0) {
             if (errno == EINTR) continue;
@@ -939,13 +977,59 @@ static void *ipc_worker(void *arg) {
                 if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
                 break;
             }
-            struct timeval tv;
-            tv.tv_sec = 2;
-            tv.tv_usec = 0;
-            (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-            handle_client(srv, cfd);
-            close(cfd);
+
+            pthread_mutex_lock(&srv->mu);
+            int reject_err = VIREO_OK;
+            if (srv->stop_flag) {
+                reject_err = VIREO_ERR_BAD_STATE;
+            } else if (srv->active_clients >= srv->cfg.max_clients) {
+                reject_err = VIREO_ERR_LOCK_BUSY;
+            } else {
+                srv->active_clients++;
+            }
+            pthread_mutex_unlock(&srv->mu);
+
+            if (reject_err != VIREO_OK) {
+                struct timeval tv;
+                tv.tv_sec = 0;
+                tv.tv_usec = 100000;
+                (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                (void)send_status_reply(cfd, IPC_OP_PING, reject_err, NULL, 0);
+                close(cfd);
+                continue;
+            }
+
+            ipc_conn_arg_t *carg = (ipc_conn_arg_t *)malloc(sizeof(*carg));
+            if (!carg) {
+                pthread_mutex_lock(&srv->mu);
+                if (srv->active_clients > 0) srv->active_clients--;
+                if (srv->active_clients == 0) pthread_cond_signal(&srv->cv);
+                pthread_mutex_unlock(&srv->mu);
+                close(cfd);
+                continue;
+            }
+            carg->srv = srv;
+            carg->cfd = cfd;
+
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            pthread_t tid;
+            int terr = pthread_create(&tid, &attr, ipc_conn_worker, carg);
+            pthread_attr_destroy(&attr);
+            if (terr != 0) {
+                free(carg);
+                struct timeval tv;
+                tv.tv_sec = 0;
+                tv.tv_usec = 100000;
+                (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                (void)send_status_reply(cfd, IPC_OP_PING, VIREO_ERR_INTERNAL, NULL, 0);
+                close(cfd);
+                pthread_mutex_lock(&srv->mu);
+                if (srv->active_clients > 0) srv->active_clients--;
+                if (srv->active_clients == 0) pthread_cond_signal(&srv->cv);
+                pthread_mutex_unlock(&srv->mu);
+            }
         }
     }
     return NULL;
@@ -979,9 +1063,23 @@ int vireo_ipc_server_start(vireo_db *db,
         srv->cfg.max_msg_bytes = VIREO_IPC_MAX_MSG_LEN;
     }
 
-    if (pipe(srv->wake_fds) != 0) {
+    if (pthread_mutex_init(&srv->mu, NULL) != 0) {
         free(srv);
-        return vireo_os_errno_to_vireo(errno);
+        return VIREO_ERR_INTERNAL;
+    }
+    if (pthread_cond_init(&srv->cv, NULL) != 0) {
+        pthread_mutex_destroy(&srv->mu);
+        free(srv);
+        return VIREO_ERR_INTERNAL;
+    }
+    srv->sync_init = 1;
+
+    if (pipe(srv->wake_fds) != 0) {
+        int e = vireo_os_errno_to_vireo(errno);
+        pthread_cond_destroy(&srv->cv);
+        pthread_mutex_destroy(&srv->mu);
+        free(srv);
+        return e;
     }
 
     srv->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -989,6 +1087,8 @@ int vireo_ipc_server_start(vireo_db *db,
         int e = vireo_os_errno_to_vireo(errno);
         close(srv->wake_fds[0]);
         close(srv->wake_fds[1]);
+        pthread_cond_destroy(&srv->cv);
+        pthread_mutex_destroy(&srv->mu);
         free(srv);
         return e;
     }
@@ -1003,6 +1103,8 @@ int vireo_ipc_server_start(vireo_db *db,
         close(srv->listen_fd);
         close(srv->wake_fds[0]);
         close(srv->wake_fds[1]);
+        pthread_cond_destroy(&srv->cv);
+        pthread_mutex_destroy(&srv->mu);
         free(srv);
         return e;
     }
@@ -1014,6 +1116,8 @@ int vireo_ipc_server_start(vireo_db *db,
         (void)unlink(socket_path);
         close(srv->wake_fds[0]);
         close(srv->wake_fds[1]);
+        pthread_cond_destroy(&srv->cv);
+        pthread_mutex_destroy(&srv->mu);
         free(srv);
         return e;
     }
@@ -1023,6 +1127,8 @@ int vireo_ipc_server_start(vireo_db *db,
         (void)unlink(socket_path);
         close(srv->wake_fds[0]);
         close(srv->wake_fds[1]);
+        pthread_cond_destroy(&srv->cv);
+        pthread_mutex_destroy(&srv->mu);
         free(srv);
         return VIREO_ERR_INTERNAL;
     }
@@ -1033,7 +1139,11 @@ int vireo_ipc_server_start(vireo_db *db,
 
 int vireo_ipc_server_stop(vireo_ipc_server *srv) {
     if (!srv) return VIREO_OK;
-    srv->stop_flag = 1;
+    if (srv->sync_init) {
+        pthread_mutex_lock(&srv->mu);
+        srv->stop_flag = 1;
+        pthread_mutex_unlock(&srv->mu);
+    }
     char b = 1;
     if (srv->wake_fds[1] >= 0) {
         ssize_t ignored = write(srv->wake_fds[1], &b, 1);
@@ -1042,6 +1152,16 @@ int vireo_ipc_server_stop(vireo_ipc_server *srv) {
     if (srv->started) {
         pthread_join(srv->thread, NULL);
         srv->started = 0;
+    }
+    if (srv->sync_init) {
+        pthread_mutex_lock(&srv->mu);
+        while (srv->active_clients > 0) {
+            pthread_cond_wait(&srv->cv, &srv->mu);
+        }
+        pthread_mutex_unlock(&srv->mu);
+        pthread_cond_destroy(&srv->cv);
+        pthread_mutex_destroy(&srv->mu);
+        srv->sync_init = 0;
     }
     if (srv->listen_fd >= 0) close(srv->listen_fd);
     if (srv->wake_fds[0] >= 0) close(srv->wake_fds[0]);
