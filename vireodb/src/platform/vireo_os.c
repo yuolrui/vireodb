@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 
 #include "vireo_os.h"
 
@@ -127,6 +127,43 @@ int vireo_os_path_is_safe(const char *path) {
         p++;
     }
     return 1;
+}
+
+static char *resolve_nearest_ancestor(const char *path) {
+    char *rp = realpath(path, NULL);
+    if (rp) return rp;
+
+    char probe[VIREO_MAX_PATH_LEN];
+    int n = snprintf(probe, sizeof(probe), "%s", path);
+    if (n < 0 || (size_t)n >= sizeof(probe)) return NULL;
+
+    for (;;) {
+        char *sl = strrchr(probe, '/');
+        if (!sl) {
+            return realpath(".", NULL);
+        }
+        if (sl == probe) {
+            probe[1] = '\0';
+        } else {
+            *sl = '\0';
+        }
+        rp = realpath(probe, NULL);
+        if (rp || strcmp(probe, "/") == 0) return rp;
+    }
+}
+
+int vireo_os_path_is_nested(const char *parent, const char *child) {
+    if (!parent || !child) return 0;
+    char *rparent = resolve_nearest_ancestor(parent);
+    char *rchild = resolve_nearest_ancestor(child);
+    const char *p = rparent ? rparent : parent;
+    const char *c = rchild ? rchild : child;
+    size_t plen = strlen(p);
+    while (plen > 1 && p[plen - 1] == '/') plen--;
+    int nested = (strncmp(c, p, plen) == 0 && (c[plen] == '\0' || c[plen] == '/'));
+    free(rparent);
+    free(rchild);
+    return nested;
 }
 
 int vireo_os_join_path(char *out, size_t out_sz, const char *dir, const char *name) {

@@ -809,6 +809,16 @@ static void test_hardening_guards(void) {
     assert(fp != NULL);
     assert(fwrite("NOT_A_WAL_SEG", 1, 13, fp) == 13);
     fclose(fp);
+    const char *stray_plus = "/tmp/vireo_s5_wal_tmp/wal/wal-+1.log";
+    fp = fopen(stray_plus, "wb");
+    assert(fp != NULL);
+    assert(fwrite("BAD_SIGN_SEG", 1, 12, fp) == 12);
+    fclose(fp);
+    const char *stray_space = "/tmp/vireo_s5_wal_tmp/wal/wal- 1.log";
+    fp = fopen(stray_space, "wb");
+    assert(fp != NULL);
+    assert(fwrite("BAD_SPACE_SEG", 1, 13, fp) == 13);
+    fclose(fp);
     vireo_wal_record_t *wrecs = NULL;
     size_t wcnt = 0;
     uint64_t max_tx = 0, wal_corrupt = 0;
@@ -818,6 +828,8 @@ static void test_hardening_guards(void) {
     vireo_wal_free_records(wrecs, wcnt);
     uint64_t stray_sz = 0;
     assert(vireo_os_file_size(stray, &stray_sz) == VIREO_OK && stray_sz == 13u);
+    assert(vireo_os_file_size(stray_plus, &stray_sz) == VIREO_OK && stray_sz == 12u);
+    assert(vireo_os_file_size(stray_space, &stray_sz) == VIREO_OK && stray_sz == 13u);
     rm_tree(wdir);
 
     /* 3. vireo_backup_metadata must reject nested path inside DB root */
@@ -961,6 +973,9 @@ static void test_hardening_guards(void) {
     assert(vireo_rotate(bdb, "audit") == VIREO_OK);
     assert(symlink(bdir, blink) == 0);
     assert(vireo_backup(bdb, "/tmp/vireo_s5_bk_link/new_sub/bak") == VIREO_ERR_INVALID_ARG);
+    assert(vireo_backup_metadata(bdb, "/tmp/vireo_s5_bk_link/new_meta_sub/bak") == VIREO_ERR_INVALID_ARG);
+    vireo_upgrade_report_t up_rep;
+    assert(vireo_migrate_db(bdir, "/tmp/vireo_s5_bk_link/new_mig_sub/bak", &up_rep) == VIREO_ERR_INVALID_ARG);
     vireo_partition_info_t bpi[4];
     size_t bpicnt = 0;
     assert(vireo_list_partitions(bdb, bpi, 4, &bpicnt) == VIREO_OK && bpicnt == 1);
@@ -976,7 +991,93 @@ static void test_hardening_guards(void) {
     unlink(blink);
     rm_tree(bdir);
 
-    printf("[PASS] Hardening guards (archive CRC order, WAL .tmp ignore, nested meta backup, IPC bounds, sync/manifest, symlink/archive)\n");
+    printf("[PASS] Hardening guards (archive CRC order, WAL strict names, nested backup/meta/migrate, IPC bounds, sync/manifest, archive busy)\n");
+}
+
+static void test_rekey_crash_recovery(void) {
+    const char *dir = "/tmp/vireo_s5_rekey_crash";
+    const char *jpath = "/tmp/vireo_s5_rekey_crash/manifest/rekey.journal";
+    rm_tree(dir);
+
+    vireo_key_t k1, k2;
+    k1.key_id = 1u;
+    k2.key_id = 2u;
+    for (int i = 0; i < 32; i++) {
+        k1.bytes[i] = (uint8_t)(0x11u + (uint8_t)i);
+        k2.bytes[i] = (uint8_t)(0xA5u ^ (uint8_t)i);
+    }
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE | VIREO_OPEN_ENCRYPTED | VIREO_OPEN_HASH_CHAIN;
+    cfg.sync_mode = VIREO_SYNC_FULL;
+    cfg.partition_max_records = 4u;
+    cfg.has_encryption_key = 1;
+    cfg.encryption_key = k1;
+
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+    for (int i = 0; i < 10; i++) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "rekey-crash-msg-%d", i);
+        vireo_record_t r;
+        memset(&r, 0, sizeof(r));
+        r.category = "audit";
+        r.level = VIREO_LOG_INFO;
+        r.event_type = 4100u + (uint32_t)i;
+        r.device_id = "rk-gw";
+        r.message = msg;
+        assert(vireo_insert(db, &r) == VIREO_OK);
+    }
+    assert(vireo_flush(db, 1) == VIREO_OK);
+
+    vireo_partition_info_t parts[8];
+    size_t pcnt = 0;
+    assert(vireo_list_partitions(db, parts, 8, &pcnt) == VIREO_OK && pcnt == 3);
+    assert(vireo_archive_partition(db, parts[0].id) == VIREO_OK);
+
+    /* Simulate crash after renaming the first partition, leaving journal + remaining staged files. */
+    assert(vireo_test_set_fault(db, VIREO_FAULT_REKEY_CRASH, 1u, VIREO_ERR_IO) == VIREO_OK);
+    assert(vireo_rotate_key(db, &k2) == VIREO_ERR_IO);
+    assert(access(jpath, F_OK) == 0);
+    assert(vireo_close(db) == VIREO_OK);
+
+    /* Read-only open must refuse to read a mid-rotation DB until RW recovery completes. */
+    vireo_config_t rocfg = cfg;
+    rocfg.open_flags = VIREO_OPEN_READ_ONLY | VIREO_OPEN_ENCRYPTED;
+    rocfg.encryption_key = k2;
+    assert(vireo_open(dir, &rocfg, &db) == VIREO_ERR_BAD_STATE);
+
+    /* RW open with old key rolls forward journal cleanly, then rejects old key_id. */
+    vireo_config_t oldcfg = cfg;
+    oldcfg.open_flags = VIREO_OPEN_ENCRYPTED;
+    oldcfg.encryption_key = k1;
+    assert(vireo_open(dir, &oldcfg, &db) == VIREO_ERR_AUTH_FAILED);
+    assert(access(jpath, F_OK) != 0);
+
+    /* RW open with new key succeeds with all 10 records intact across archived/sealed/active. */
+    vireo_config_t newcfg = cfg;
+    newcfg.open_flags = VIREO_OPEN_ENCRYPTED;
+    newcfg.encryption_key = k2;
+    assert(vireo_open(dir, &newcfg, &db) == VIREO_OK);
+
+    vireo_query_t q;
+    memset(&q, 0, sizeof(q));
+    q.category = "audit";
+    q.include_archived = 1;
+    q.limit = 32;
+    vireo_result_t res;
+    assert(vireo_query(db, &q, &res) == VIREO_OK);
+    assert(res.count == 10 && res.skipped_corrupt == 0);
+    vireo_free_result(&res);
+
+    uint64_t checked = 0, bad = 0;
+    assert(vireo_verify_integrity(db, 0, &checked, &bad) == VIREO_OK);
+    assert(checked == 10 && bad == 0);
+
+    assert(vireo_close(db) == VIREO_OK);
+    rm_tree(dir);
+    printf("[PASS] Crash-recoverable key rotation journal (mid-commit roll-forward + RO/old-key guards)\n");
 }
 
 int main(void) {
@@ -984,6 +1085,7 @@ int main(void) {
     test_vireo_guard_aead();
     test_encrypted_db_end_to_end();
     test_rotate_key();
+    test_rekey_crash_recovery();
     test_salvage_and_concurrent_archive_query();
     test_vireo_sync_and_upgrade();
     test_signed_sync_migrate_and_archive_guard();

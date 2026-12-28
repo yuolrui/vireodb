@@ -5,6 +5,7 @@
 #include "vireo_crypto.h"
 #include "vireo_os.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -283,6 +284,7 @@ int vireo_wal_recover(const char *root_dir,
         unsigned s = 0;
         char tail = 0;
         if (strncmp(ent->d_name, "wal-", 4) == 0 &&
+            isdigit((unsigned char)ent->d_name[4]) &&
             sscanf(ent->d_name, "wal-%u.log%c", &s, &tail) == 1 && s > 0) {
             if (seg_cnt == seg_cap) {
                 size_t ncap = seg_cap == 0 ? 8u : seg_cap * 2u;
@@ -346,12 +348,7 @@ int vireo_wal_recover(const char *root_dir,
                 need_trunc = 1;
                 break;
             }
-            uint16_t ver = vireo_get_u16(hdr + 4);
-            if (ver == 0 || ver > VIREO_WAL_VERSION) {
-                corrupt_frames++;
-                need_trunc = 1;
-                break;
-            }
+            uint16_t ver   = vireo_get_u16(hdr + 4);
             uint16_t ftype = vireo_get_u16(hdr + 6);
             uint32_t plen  = vireo_get_u32(hdr + 8);
             uint64_t tx_id = vireo_get_u64(hdr + 12);
@@ -393,6 +390,13 @@ int vireo_wal_recover(const char *root_dir,
             uint32_t actual_crc = vireo_crc32(hdr, sizeof(hdr));
             if (plen > 0 && payload) actual_crc = vireo_crc32_update(actual_crc, payload, plen);
             if (expect_crc != actual_crc) {
+                free(payload);
+                corrupt_frames++;
+                need_trunc = 1;
+                break;
+            }
+
+            if (ver == 0 || ver > VIREO_WAL_VERSION) {
                 free(payload);
                 corrupt_frames++;
                 need_trunc = 1;

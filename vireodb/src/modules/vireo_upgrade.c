@@ -89,25 +89,11 @@ static int copy_file_atomic(const char *src, const char *dst, uint32_t mode) {
     return VIREO_OK;
 }
 
-static int path_is_same_or_nested(const char *parent, const char *child) {
-    char *rp = realpath(parent, NULL);
-    const char *p = rp ? rp : parent;
-    size_t plen = strlen(p);
-    while (plen > 1 && p[plen - 1] == '/') plen--;
-
-    char *rc = realpath(child, NULL);
-    const char *c = rc ? rc : child;
-    int nested = (strncmp(c, p, plen) == 0 && (c[plen] == '\0' || c[plen] == '/'));
-    free(rp);
-    free(rc);
-    return nested;
-}
-
 int vireo_backup_metadata(vireo_db *db, const char *dest_dir) {
     if (!db || !dest_dir || !vireo_os_path_is_safe(dest_dir)) {
         return VIREO_ERR_INVALID_ARG;
     }
-    if (path_is_same_or_nested(db->root_dir, dest_dir)) {
+    if (vireo_os_path_is_nested(db->root_dir, dest_dir)) {
         return VIREO_ERR_INVALID_ARG;
     }
 
@@ -238,7 +224,7 @@ int vireo_migrate_db(const char *db_path,
     if (!vireo_os_path_is_safe(db_path) || !vireo_os_path_is_safe(backup_dir)) {
         return VIREO_ERR_INVALID_ARG;
     }
-    if (path_is_same_or_nested(db_path, backup_dir)) {
+    if (vireo_os_path_is_nested(db_path, backup_dir)) {
         return VIREO_ERR_INVALID_ARG;
     }
     if (report) memset(report, 0, sizeof(*report));

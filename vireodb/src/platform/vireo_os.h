@@ -27,6 +27,7 @@ void vireo_os_sleep_ms(uint32_t ms);
 /* Path & name safety */
 int vireo_os_validate_name(const char *name, size_t max_len);
 int vireo_os_path_is_safe(const char *path);
+int vireo_os_path_is_nested(const char *parent, const char *child);
 int vireo_os_join_path(char *out, size_t out_sz, const char *dir, const char *name);
 
 /* Directory & file operations */

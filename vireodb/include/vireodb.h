@@ -438,7 +438,8 @@ typedef enum vireo_fault_point {
     VIREO_FAULT_DATA_FSYNC_FAIL  = 6,
     VIREO_FAULT_MANIFEST_RENAME  = 7,
     VIREO_FAULT_DISK_FULL        = 8,
-    VIREO_FAULT_DELETE_CRASH     = 9
+    VIREO_FAULT_DELETE_CRASH     = 9,
+    VIREO_FAULT_REKEY_CRASH      = 10
 } vireo_fault_point_t;
 
 /* ---------------- Public API ---------------- */
