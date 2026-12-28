@@ -1237,7 +1237,7 @@ static void *ipc_worker(void *arg) {
                 if (slot >= 0 && srv->active_fds[slot] == cfd) srv->active_fds[slot] = -1;
                 close(cfd);
                 if (srv->active_clients > 0) srv->active_clients--;
-                if (srv->active_clients == 0) pthread_cond_signal(&srv->cv);
+                pthread_cond_signal(&srv->cv);
                 pthread_mutex_unlock(&srv->mu);
                 continue;
             }
@@ -1262,7 +1262,7 @@ static void *ipc_worker(void *arg) {
                 if (slot >= 0 && srv->active_fds[slot] == cfd) srv->active_fds[slot] = -1;
                 close(cfd);
                 if (srv->active_clients > 0) srv->active_clients--;
-                if (srv->active_clients == 0) pthread_cond_signal(&srv->cv);
+                pthread_cond_signal(&srv->cv);
                 pthread_mutex_unlock(&srv->mu);
             }
         }

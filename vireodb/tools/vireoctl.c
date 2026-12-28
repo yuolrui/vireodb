@@ -146,6 +146,11 @@ static void print_usage(const char *prog) {
         "  export <db_dir> [category|all] [limit]\n"
         "  sql <db_dir> <statement>\n"
         "  serve <db_dir> <socket_path>\n"
+        "  ping <socket_path>\n"
+        "  ipc-stats <socket_path>\n"
+        "  ipc-health <socket_path>\n"
+        "  ipc-recent <socket_path> [category|all] [limit]\n"
+        "  ipc-sql <socket_path> <statement>\n"
         "  verify <db_dir>\n"
         "  verify-backup <backup_dir>\n"
         "  rebuild-index <db_dir> [part_id]\n"
@@ -198,14 +203,11 @@ static void print_records(const vireo_result_t *res) {
     }
 }
 
-static void fprint_json_str(FILE *fp, const char *s) {
-    if (!s) {
-        fputs("null", fp);
-        return;
-    }
+static void fprint_json_bytes(FILE *fp, const uint8_t *s, size_t len) {
     fputc('"', fp);
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        switch (*p) {
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = s[i];
+        switch (c) {
             case '"':  fputs("\\\"", fp); break;
             case '\\': fputs("\\\\", fp); break;
             case '\b': fputs("\\b", fp);  break;
@@ -214,12 +216,20 @@ static void fprint_json_str(FILE *fp, const char *s) {
             case '\r': fputs("\\r", fp);  break;
             case '\t': fputs("\\t", fp);  break;
             default:
-                if (*p < 0x20u) fprintf(fp, "\\u%04x", (unsigned)*p);
-                else fputc((int)*p, fp);
+                if (c < 0x20u) fprintf(fp, "\\u%04x", (unsigned)c);
+                else fputc((int)c, fp);
                 break;
         }
     }
     fputc('"', fp);
+}
+
+static void fprint_json_str(FILE *fp, const char *s) {
+    if (!s) {
+        fputs("null", fp);
+        return;
+    }
+    fprint_json_bytes(fp, (const uint8_t *)s, strlen(s));
 }
 
 static void mask_ip(const char *ip, char *out, size_t out_sz) {
@@ -279,25 +289,12 @@ static void print_record_jsonl(const vireo_record_t *r, int redact) {
         for (uint16_t i = 0; i < r->extra_count; i++) {
             const vireo_kv_t *kv = &r->extras[i];
             if (i > 0) fputc(',', stdout);
-            /* Print key as JSON string (length-safe via manual escape). */
-            fputc('"', stdout);
-            for (uint32_t j = 0; j < kv->key_len; j++) {
-                unsigned char ch = (unsigned char)kv->key[j];
-                switch (ch) {
-                    case '"':  fputs("\\\"", stdout); break;
-                    case '\\': fputs("\\\\", stdout); break;
-                    case '\b': fputs("\\b", stdout);  break;
-                    case '\f': fputs("\\f", stdout);  break;
-                    case '\n': fputs("\\n", stdout);  break;
-                    case '\r': fputs("\\r", stdout);  break;
-                    case '\t': fputs("\\t", stdout);  break;
-                    default:
-                        if (ch < 0x20u) fprintf(stdout, "\\u%04x", (unsigned)ch);
-                        else fputc((int)ch, stdout);
-                        break;
-                }
+            if (kv->key && kv->key_len > 0) {
+                fprint_json_bytes(stdout, (const uint8_t *)kv->key, kv->key_len);
+            } else {
+                fputs("\"\"", stdout);
             }
-            fputs("\":", stdout);
+            fputc(':', stdout);
             switch (kv->type) {
                 case VIREO_VAL_INT64:
                     printf("%lld", (long long)kv->i64);
@@ -313,28 +310,15 @@ static void print_record_jsonl(const vireo_record_t *r, int redact) {
                     }
                     break;
                 case VIREO_VAL_STRING:
-                    fputc('"', stdout);
-                    for (uint32_t j = 0; j < kv->data_len; j++) {
-                        unsigned char ch = kv->data[j];
-                        switch (ch) {
-                            case '"':  fputs("\\\"", stdout); break;
-                            case '\\': fputs("\\\\", stdout); break;
-                            case '\b': fputs("\\b", stdout);  break;
-                            case '\f': fputs("\\f", stdout);  break;
-                            case '\n': fputs("\\n", stdout);  break;
-                            case '\r': fputs("\\r", stdout);  break;
-                            case '\t': fputs("\\t", stdout);  break;
-                            default:
-                                if (ch < 0x20u) fprintf(stdout, "\\u%04x", (unsigned)ch);
-                                else fputc((int)ch, stdout);
-                                break;
-                        }
+                    if (kv->data && kv->data_len > 0) {
+                        fprint_json_bytes(stdout, kv->data, kv->data_len);
+                    } else {
+                        fputs("\"\"", stdout);
                     }
-                    fputc('"', stdout);
                     break;
                 case VIREO_VAL_BYTES:
                     fputc('"', stdout);
-                    for (uint32_t j = 0; j < kv->data_len; j++) {
+                    for (uint32_t j = 0; kv->data && j < kv->data_len; j++) {
                         printf("%02x", (unsigned)kv->data[j]);
                     }
                     fputc('"', stdout);
@@ -347,6 +331,54 @@ static void print_record_jsonl(const vireo_record_t *r, int redact) {
         fputc('}', stdout);
     }
     puts("}");
+}
+
+static void print_stats(const vireo_stats_t *st) {
+    printf("writes=%llu bytes=%llu failures=%llu queries=%llu corrupt=%llu\n"
+           "partitions=%u (active=%u sealed=%u archived=%u pending_del=%u)\n"
+           "data_bytes=%llu archive_bytes=%llu wal_bytes=%llu free_disk=%llu\n"
+           "mem_used=%zu mem_peak=%zu mem_limit=%zu last_seq=%llu\n",
+           (unsigned long long)st->write_count, (unsigned long long)st->write_bytes,
+           (unsigned long long)st->write_failures, (unsigned long long)st->query_count,
+           (unsigned long long)st->corrupt_records,
+           st->partition_count, st->active_partitions, st->sealed_partitions,
+           st->archived_partitions, st->pending_delete_partitions,
+           (unsigned long long)st->total_data_bytes, (unsigned long long)st->total_archive_bytes,
+           (unsigned long long)st->wal_bytes, (unsigned long long)st->disk_free_bytes,
+           st->memory_used_bytes, st->memory_peak_bytes, st->memory_limit_bytes,
+           (unsigned long long)st->last_seq);
+}
+
+static void print_health(const vireo_health_t *h) {
+    printf("status=%s read_only=%d disk_full=%d corrupt=%d clock_rollback=%d "
+           "index_degraded=%d lock_supported=%d\ndetail=%s\n",
+           health_name(h->status), h->read_only, h->degraded_disk_full,
+           h->degraded_corrupt, h->degraded_clock_rollback,
+           h->degraded_index, h->lock_supported, h->detail);
+}
+
+static void print_sql_result(const vireo_sql_result_t *sres, int redact) {
+    if (sres->kind == VIREO_SQL_RES_ROWS) {
+        for (size_t i = 0; i < sres->rows.count; i++) {
+            print_record_jsonl(&sres->rows.records[i], redact);
+        }
+    } else if (sres->kind == VIREO_SQL_RES_AGG) {
+        printf("{\"total_count\":%llu,\"scanned_records\":%llu,\"buckets\":[",
+               (unsigned long long)sres->agg.total_count,
+               (unsigned long long)sres->agg.scanned_records);
+        for (size_t i = 0; i < sres->agg.count; i++) {
+            const vireo_agg_bucket_t *b = &sres->agg.buckets[i];
+            if (i > 0) fputc(',', stdout);
+            printf("{\"bucket_ts_ms\":%lld,\"event_type\":%u,\"level\":%u,\"key\":",
+                   (long long)b->bucket_ts_ms, b->event_type, (unsigned)b->level);
+            fprint_json_str(stdout, b->key);
+            printf(",\"count\":%llu,\"bytes\":%llu}",
+                   (unsigned long long)b->count, (unsigned long long)b->bytes);
+        }
+        puts("]}");
+    } else if (sres->kind == VIREO_SQL_RES_INSERT) {
+        printf("{\"inserted_seq\":%llu}\n", (unsigned long long)sres->inserted_seq);
+    }
 }
 
 static int parse_u64_strict(const char *s, uint64_t *out) {
@@ -542,19 +574,7 @@ int main(int argc, char **argv) {
         int err = vireo_get_stats(db, &st);
         vireo_close(db);
         if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); goto out; }
-        printf("writes=%llu bytes=%llu failures=%llu queries=%llu corrupt=%llu\n"
-               "partitions=%u (active=%u sealed=%u archived=%u pending_del=%u)\n"
-               "data_bytes=%llu archive_bytes=%llu wal_bytes=%llu free_disk=%llu\n"
-               "mem_used=%zu mem_peak=%zu mem_limit=%zu last_seq=%llu\n",
-               (unsigned long long)st.write_count, (unsigned long long)st.write_bytes,
-               (unsigned long long)st.write_failures, (unsigned long long)st.query_count,
-               (unsigned long long)st.corrupt_records,
-               st.partition_count, st.active_partitions, st.sealed_partitions,
-               st.archived_partitions, st.pending_delete_partitions,
-               (unsigned long long)st.total_data_bytes, (unsigned long long)st.total_archive_bytes,
-               (unsigned long long)st.wal_bytes, (unsigned long long)st.disk_free_bytes,
-               st.memory_used_bytes, st.memory_peak_bytes, st.memory_limit_bytes,
-               (unsigned long long)st.last_seq);
+        print_stats(&st);
         rc = 0;
         goto out;
     }
@@ -566,11 +586,7 @@ int main(int argc, char **argv) {
         int err = vireo_get_health(db, &h);
         vireo_close(db);
         if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); goto out; }
-        printf("status=%s read_only=%d disk_full=%d corrupt=%d clock_rollback=%d "
-               "index_degraded=%d lock_supported=%d\ndetail=%s\n",
-               health_name(h.status), h.read_only, h.degraded_disk_full,
-               h.degraded_corrupt, h.degraded_clock_rollback,
-               h.degraded_index, h.lock_supported, h.detail);
+        print_health(&h);
         rc = h.status == VIREO_HEALTH_CRITICAL ? 2 : 0;
         goto out;
     }
@@ -702,29 +718,79 @@ int main(int argc, char **argv) {
             vireo_close(db);
             goto out;
         }
-        if (sres.kind == VIREO_SQL_RES_ROWS) {
-            for (size_t i = 0; i < sres.rows.count; i++) {
-                print_record_jsonl(&sres.rows.records[i], opts.redact);
-            }
-        } else if (sres.kind == VIREO_SQL_RES_AGG) {
-            printf("{\"total_count\":%llu,\"scanned_records\":%llu,\"buckets\":[",
-                   (unsigned long long)sres.agg.total_count,
-                   (unsigned long long)sres.agg.scanned_records);
-            for (size_t i = 0; i < sres.agg.count; i++) {
-                const vireo_agg_bucket_t *b = &sres.agg.buckets[i];
-                if (i > 0) fputc(',', stdout);
-                printf("{\"bucket_ts_ms\":%lld,\"event_type\":%u,\"level\":%u,\"key\":",
-                       (long long)b->bucket_ts_ms, b->event_type, (unsigned)b->level);
-                fprint_json_str(stdout, b->key);
-                printf(",\"count\":%llu,\"bytes\":%llu}",
-                       (unsigned long long)b->count, (unsigned long long)b->bytes);
-            }
-            puts("]}");
-        } else if (sres.kind == VIREO_SQL_RES_INSERT) {
-            printf("{\"inserted_seq\":%llu}\n", (unsigned long long)sres.inserted_seq);
-        }
+        print_sql_result(&sres, opts.redact);
         vireo_sql_free_result(&sres);
         vireo_close(db);
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "ping") == 0 && npos >= 2) {
+        char ver[64];
+        memset(ver, 0, sizeof(ver));
+        int err = vireo_ipc_client_ping(pos[1], ver, sizeof(ver));
+        if (err != VIREO_OK) {
+            fprintf(stderr, "error: vireo_ipc_client_ping(%s): %s\n", pos[1], vireo_strerror(err));
+            goto out;
+        }
+        printf("pong version=%s\n", ver);
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "ipc-stats") == 0 && npos >= 2) {
+        vireo_stats_t st;
+        int err = vireo_ipc_client_stats(pos[1], &st);
+        if (err != VIREO_OK) {
+            fprintf(stderr, "error: vireo_ipc_client_stats(%s): %s\n", pos[1], vireo_strerror(err));
+            goto out;
+        }
+        print_stats(&st);
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "ipc-health") == 0 && npos >= 2) {
+        vireo_health_t h;
+        int err = vireo_ipc_client_health(pos[1], &h);
+        if (err != VIREO_OK) {
+            fprintf(stderr, "error: vireo_ipc_client_health(%s): %s\n", pos[1], vireo_strerror(err));
+            goto out;
+        }
+        print_health(&h);
+        rc = h.status == VIREO_HEALTH_CRITICAL ? 2 : 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "ipc-recent") == 0 && npos >= 2) {
+        const char *cat = (npos >= 3 && strcmp(pos[2], "all") != 0) ? pos[2] : NULL;
+        uint32_t limit = 20u;
+        if (npos >= 4 && (parse_u32_strict(pos[3], &limit) != VIREO_OK || limit == 0)) {
+            fprintf(stderr, "error: invalid limit value '%s'\n", pos[3]);
+            goto out;
+        }
+        vireo_result_t res;
+        int err = vireo_ipc_client_query_recent(pos[1], cat, limit, &res);
+        if (err != VIREO_OK) {
+            fprintf(stderr, "error: vireo_ipc_client_query_recent(%s): %s\n", pos[1], vireo_strerror(err));
+            goto out;
+        }
+        print_records(&res);
+        vireo_free_result(&res);
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "ipc-sql") == 0 && npos >= 3) {
+        vireo_sql_result_t sres;
+        memset(&sres, 0, sizeof(sres));
+        int err = vireo_ipc_client_sql(pos[1], pos[2], NULL, 0, &sres);
+        if (err != VIREO_OK) {
+            fprintf(stderr, "error: vireo_ipc_client_sql(%s): %s\n", pos[1], vireo_strerror(err));
+            goto out;
+        }
+        print_sql_result(&sres, opts.redact);
+        vireo_sql_free_result(&sres);
         rc = 0;
         goto out;
     }
