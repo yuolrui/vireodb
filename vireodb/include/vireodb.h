@@ -699,6 +699,55 @@ int vireo_migrate_db(const char *db_path,
                      const char *backup_dir,
                      vireo_upgrade_report_t *report);
 
+/* ---------------- Optional Lightweight Parameterized SQL Subset ---------------- */
+
+typedef enum vireo_sql_param_type {
+    VIREO_SQL_PARAM_NULL   = 0,
+    VIREO_SQL_PARAM_INT64  = 1,
+    VIREO_SQL_PARAM_UINT64 = 2,
+    VIREO_SQL_PARAM_STRING = 3
+} vireo_sql_param_type_t;
+
+typedef struct vireo_sql_param {
+    vireo_sql_param_type_t type;
+    int64_t  i64;
+    uint64_t u64;
+    const char *str; /* NUL-terminated when type == VIREO_SQL_PARAM_STRING */
+} vireo_sql_param_t;
+
+typedef enum vireo_sql_result_kind {
+    VIREO_SQL_RES_ROWS   = 1,
+    VIREO_SQL_RES_AGG    = 2,
+    VIREO_SQL_RES_INSERT = 3
+} vireo_sql_result_kind_t;
+
+typedef struct vireo_sql_result {
+    vireo_sql_result_kind_t kind;
+    vireo_result_t rows;
+    vireo_agg_result_t agg;
+    uint64_t inserted_seq;
+} vireo_sql_result_t;
+
+/**
+ * Execute a single-category, parameterized SQL subset statement over VireoDB.
+ * Supports:
+ *   - SELECT (* | col list | COUNT(*) | <group_col>, COUNT(*)) FROM <cat|*>
+ *     [WHERE <AND-predicates, LIKE '%kw%'>]
+ *     [GROUP BY event_type | level | device_id | time_bucket(<ms>)]
+ *     [ORDER BY ts_ms|seq [ASC|DESC]] [LIMIT <n>] [OFFSET <m>]
+ *   - INSERT INTO <category> (<cols>) VALUES (<vals>)
+ * Rejects JOIN, UNION, subqueries, OR, DDL, DELETE/UPDATE, comments, and
+ * multi-statement inputs. Caller must release *out via vireo_sql_free_result().
+ */
+int vireo_sql_exec(vireo_db *db,
+                   const char *sql,
+                   const vireo_sql_param_t *params,
+                   size_t param_count,
+                   vireo_sql_result_t *out);
+
+/** Release resources allocated by vireo_sql_exec() or vireo_ipc_client_sql(). */
+int vireo_sql_free_result(vireo_sql_result_t *res);
+
 /* ---------------- Stage 5: Local Controlled UDS IPC ---------------- */
 
 #define VIREO_IPC_MAX_MSG_LEN (256u * 1024u)
@@ -732,6 +781,17 @@ int vireo_ipc_client_query_recent(const char *socket_path,
                                   const char *category,
                                   uint32_t n,
                                   vireo_result_t *result);
+int vireo_ipc_client_query(const char *socket_path,
+                           const vireo_query_t *query,
+                           vireo_result_t *result);
+int vireo_ipc_client_aggregate(const char *socket_path,
+                               const vireo_agg_query_t *agg,
+                               vireo_agg_result_t *result);
+int vireo_ipc_client_sql(const char *socket_path,
+                         const char *sql,
+                         const vireo_sql_param_t *params,
+                         size_t param_count,
+                         vireo_sql_result_t *out);
 int vireo_ipc_client_stats(const char *socket_path, vireo_stats_t *stats);
 int vireo_ipc_client_health(const char *socket_path, vireo_health_t *health);
 

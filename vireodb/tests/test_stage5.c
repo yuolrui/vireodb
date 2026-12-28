@@ -1080,6 +1080,184 @@ static void test_rekey_crash_recovery(void) {
     printf("[PASS] Crash-recoverable key rotation journal (mid-commit roll-forward + RO/old-key guards)\n");
 }
 
+static void test_sql_subset_and_ipc_extended(void) {
+    const char *dir = "/tmp/vireo_s5_sql_ipc";
+    const char *sock = "/tmp/vireo_s5_sql_ipc.sock";
+    rm_tree(dir);
+    unlink(sock);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE;
+    cfg.sync_mode = VIREO_SYNC_FULL;
+
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+
+    /* 1. Parameterized INSERT INTO via SQL subset (including escaped quote literal). */
+    vireo_sql_param_t ins_params[6];
+    memset(ins_params, 0, sizeof(ins_params));
+    ins_params[0].type = VIREO_SQL_PARAM_INT64;  ins_params[0].i64 = 1762000001000LL;
+    ins_params[1].type = VIREO_SQL_PARAM_UINT64; ins_params[1].u64 = VIREO_LOG_WARN;
+    ins_params[2].type = VIREO_SQL_PARAM_UINT64; ins_params[2].u64 = 301u;
+    ins_params[3].type = VIREO_SQL_PARAM_STRING; ins_params[3].str = "fw-edge-1";
+    ins_params[4].type = VIREO_SQL_PARAM_STRING; ins_params[4].str = "DENY";
+    ins_params[5].type = VIREO_SQL_PARAM_STRING; ins_params[5].str = "ssh timeout from 10.0.0.5";
+
+    vireo_sql_result_t sres;
+    assert(vireo_sql_exec(db,
+                          "INSERT INTO audit (ts_ms, level, event_type, device_id, action, message) "
+                          "VALUES (?, ?, ?, ?, ?, ?)",
+                          ins_params, 6, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_INSERT && sres.inserted_seq == 1u);
+    vireo_sql_free_result(&sres);
+
+    assert(vireo_sql_exec(db,
+                          "INSERT INTO audit (ts_ms, level, event_type, device_id, action, message, src_ip) "
+                          "VALUES (1762000002000, 2, 302, 'fw-edge-1', 'ALLOW', 'it''s DROP -- safe literal', '10.0.0.9');",
+                          NULL, 0, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_INSERT && sres.inserted_seq == 2u);
+    vireo_sql_free_result(&sres);
+
+    assert(vireo_sql_exec(db,
+                          "INSERT INTO audit (ts_ms, level, event_type, device_id, action, message) "
+                          "VALUES (1762000003500, 4, 301, 'fw-edge-2', 'DENY', 'ssh timeout retry')",
+                          NULL, 0, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_INSERT && sres.inserted_seq == 3u);
+    vireo_sql_free_result(&sres);
+    assert(vireo_flush(db, 1) == VIREO_OK);
+
+    /* 2. SELECT with WHERE, LIKE, parameterized bindings, ORDER BY, LIMIT, OFFSET. */
+    vireo_sql_param_t qp[3];
+    memset(qp, 0, sizeof(qp));
+    qp[0].type = VIREO_SQL_PARAM_INT64;  qp[0].i64 = 1762000001000LL;
+    qp[1].type = VIREO_SQL_PARAM_STRING; qp[1].str = "%timeout%";
+    qp[2].type = VIREO_SQL_PARAM_UINT64; qp[2].u64 = 1u;
+    assert(vireo_sql_exec(db,
+                          "SELECT ts_ms, device_id, message FROM audit "
+                          "WHERE ts_ms >= ? AND message LIKE ? "
+                          "ORDER BY ts_ms DESC LIMIT ? OFFSET 0;",
+                          qp, 3, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_ROWS && sres.rows.count == 1u);
+    assert(strcmp(sres.rows.records[0].device_id, "fw-edge-2") == 0);
+    assert(sres.rows.records[0].ts_ms == 1762000003500LL);
+    vireo_sql_free_result(&sres);
+
+    /* String literal containing SQL-like keywords must still match normally. */
+    assert(vireo_sql_exec(db,
+                          "SELECT * FROM audit WHERE src_ip = '10.0.0.9' AND message LIKE '%DROP --%'",
+                          NULL, 0, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_ROWS && sres.rows.count == 1u);
+    assert(strcmp(sres.rows.records[0].src_ip, "10.0.0.9") == 0);
+    vireo_sql_free_result(&sres);
+
+    /* 3. COUNT(*) and GROUP BY (device_id, event_type, level, time_bucket). */
+    assert(vireo_sql_exec(db, "SELECT COUNT(*) FROM audit WHERE action = 'DENY'",
+                          NULL, 0, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_AGG && sres.agg.total_count == 2u);
+    vireo_sql_free_result(&sres);
+
+    assert(vireo_sql_exec(db, "SELECT device_id, COUNT(*) AS cnt FROM audit GROUP BY device_id",
+                          NULL, 0, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_AGG && sres.agg.count == 2u && sres.agg.total_count == 3u);
+    vireo_sql_free_result(&sres);
+
+    assert(vireo_sql_exec(db, "SELECT time_bucket(2000) AS b, COUNT(*) FROM audit GROUP BY time_bucket(2000)",
+                          NULL, 0, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_AGG && sres.agg.count == 2u && sres.agg.total_count == 3u);
+    vireo_sql_free_result(&sres);
+
+    /* 4. Reject unsupported / dangerous SQL constructs and param mismatches. */
+    assert(vireo_sql_exec(db, "SELECT * FROM audit JOIN events", NULL, 0, &sres) == VIREO_ERR_UNSUPPORTED);
+    assert(vireo_sql_exec(db, "SELECT * FROM audit UNION SELECT * FROM events", NULL, 0, &sres) == VIREO_ERR_UNSUPPORTED);
+    assert(vireo_sql_exec(db, "SELECT * FROM audit WHERE device_id = (SELECT device_id FROM audit)", NULL, 0, &sres) == VIREO_ERR_UNSUPPORTED);
+    assert(vireo_sql_exec(db, "DROP TABLE audit", NULL, 0, &sres) == VIREO_ERR_UNSUPPORTED);
+    assert(vireo_sql_exec(db, "DELETE FROM audit WHERE ts_ms > 0", NULL, 0, &sres) == VIREO_ERR_UNSUPPORTED);
+    assert(vireo_sql_exec(db, "UPDATE audit SET action = 'ALLOW'", NULL, 0, &sres) == VIREO_ERR_UNSUPPORTED);
+    assert(vireo_sql_exec(db, "SELECT * FROM audit WHERE action = 'ALLOW' OR action = 'DENY'", NULL, 0, &sres) == VIREO_ERR_UNSUPPORTED);
+    assert(vireo_sql_exec(db, "SELECT * FROM audit -- trailing comment", NULL, 0, &sres) == VIREO_ERR_UNSUPPORTED);
+    assert(vireo_sql_exec(db, "SELECT /* c */ * FROM audit", NULL, 0, &sres) == VIREO_ERR_UNSUPPORTED);
+    assert(vireo_sql_exec(db, "SELECT * FROM audit; SELECT * FROM audit", NULL, 0, &sres) == VIREO_ERR_UNSUPPORTED);
+    assert(vireo_sql_exec(db, "SELECT * FROM audit WHERE message LIKE '%a%b%'", NULL, 0, &sres) == VIREO_ERR_UNSUPPORTED);
+    assert(vireo_sql_exec(db, "SELECT * FROM audit WHERE device_id = ?", NULL, 0, &sres) == VIREO_ERR_INVALID_ARG);
+    assert(vireo_sql_exec(db, "SELECT * FROM audit", qp, 1, &sres) == VIREO_ERR_INVALID_ARG);
+
+    /* 5. Extended VireoIPC (AF_UNIX): query, aggregate, and SQL (rows, agg, insert, reject). */
+    vireo_ipc_config_t icfg;
+    memset(&icfg, 0, sizeof(icfg));
+    icfg.socket_mode = 0600u;
+    icfg.restrict_uid = 1;
+    icfg.allowed_uid = (uint32_t)getuid();
+    icfg.max_msg_bytes = 65536u;
+
+    vireo_ipc_server *srv = NULL;
+    assert(vireo_ipc_server_start(db, sock, &icfg, &srv) == VIREO_OK);
+
+    /* IPC structured query */
+    vireo_query_t iq;
+    memset(&iq, 0, sizeof(iq));
+    iq.category = "audit";
+    iq.action = "ALLOW";
+    iq.src_ip = "10.0.0.9";
+    iq.limit = 10;
+    vireo_result_t ires;
+    assert(vireo_ipc_client_query(sock, &iq, &ires) == VIREO_OK);
+    assert(ires.count == 1u);
+    assert(ires.records[0].seq == 2u);
+    assert(ires.records[0].src_ip && strcmp(ires.records[0].src_ip, "10.0.0.9") == 0);
+    assert(ires.records[0].device_id && strcmp(ires.records[0].device_id, "fw-edge-1") == 0);
+    vireo_free_result(&ires);
+
+    /* IPC aggregate */
+    vireo_agg_query_t iaq;
+    memset(&iaq, 0, sizeof(iaq));
+    iaq.filter.category = "audit";
+    iaq.group_by = VIREO_GROUP_EVENT_TYPE;
+    vireo_agg_result_t iares;
+    assert(vireo_ipc_client_aggregate(sock, &iaq, &iares) == VIREO_OK);
+    assert(iares.total_count == 3u && iares.count == 2u);
+    vireo_free_agg_result(&iares);
+
+    /* IPC SQL INSERT + SELECT + GROUP BY + rejection */
+    vireo_sql_param_t ip_ins[3];
+    memset(ip_ins, 0, sizeof(ip_ins));
+    ip_ins[0].type = VIREO_SQL_PARAM_INT64;  ip_ins[0].i64 = 1762000004000LL;
+    ip_ins[1].type = VIREO_SQL_PARAM_STRING; ip_ins[1].str = "php-worker";
+    ip_ins[2].type = VIREO_SQL_PARAM_STRING; ip_ins[2].str = "ipc sql insert";
+    assert(vireo_ipc_client_sql(sock,
+                                "INSERT INTO audit (ts_ms, device_id, message) VALUES (?, ?, ?)",
+                                ip_ins, 3, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_INSERT && sres.inserted_seq == 4u);
+    vireo_sql_free_result(&sres);
+
+    vireo_sql_param_t ip_sel;
+    memset(&ip_sel, 0, sizeof(ip_sel));
+    ip_sel.type = VIREO_SQL_PARAM_STRING;
+    ip_sel.str = "php-worker";
+    assert(vireo_ipc_client_sql(sock,
+                                "SELECT * FROM audit WHERE device_id = ? LIMIT 10",
+                                &ip_sel, 1, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_ROWS && sres.rows.count == 1u);
+    assert(strcmp(sres.rows.records[0].message, "ipc sql insert") == 0);
+    vireo_sql_free_result(&sres);
+
+    assert(vireo_ipc_client_sql(sock,
+                                "SELECT COUNT(*) FROM audit",
+                                NULL, 0, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_AGG && sres.agg.total_count == 4u);
+    vireo_sql_free_result(&sres);
+
+    assert(vireo_ipc_client_sql(sock,
+                                "DROP TABLE audit",
+                                NULL, 0, &sres) == VIREO_ERR_UNSUPPORTED);
+
+    assert(vireo_ipc_server_stop(srv) == VIREO_OK);
+    assert(vireo_close(db) == VIREO_OK);
+    unlink(sock);
+    rm_tree(dir);
+    printf("[PASS] Lightweight parameterized SQL subset + extended AF_UNIX IPC (query, aggregate, SQL)\n");
+}
+
 int main(void) {
     test_version_and_errors();
     test_vireo_guard_aead();
@@ -1090,6 +1268,7 @@ int main(void) {
     test_vireo_sync_and_upgrade();
     test_signed_sync_migrate_and_archive_guard();
     test_vireo_ipc_uds();
+    test_sql_subset_and_ipc_extended();
     test_hardening_guards();
     printf("ALL STAGE 5 TESTS PASSED\n");
     return 0;

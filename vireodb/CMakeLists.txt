@@ -35,6 +35,7 @@ set(VIREO_SRCS
     src/modules/vireo_sync.c
     src/modules/vireo_upgrade.c
     src/modules/vireo_ipc.c
+    src/modules/vireo_sql.c
 )
 
 set(VIREO_CFLAGS -Wall -Wextra -Werror -Wpedantic)
