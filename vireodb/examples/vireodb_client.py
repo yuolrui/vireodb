@@ -15,6 +15,15 @@ OP_QUERY_RECENT = 3
 OP_QUERY = 6
 OP_AGGREGATE = 7
 OP_SQL = 8
+OP_SQL_EX = 9
+
+ER_FLAG_HAS_KV = 1
+
+VAL_INT64 = 1
+VAL_UINT64 = 2
+VAL_DOUBLE = 3
+VAL_STRING = 4
+VAL_BYTES = 5
 
 PARAM_NULL = 0
 PARAM_INT64 = 1
@@ -63,9 +72,10 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
 def _unpack_ext_rows(buf: bytes, off: int) -> dict:
     (
         count, scanned, pruned, skipped, has_more,
-        next_part_id, next_offset, next_seq, snapshot_seq, _resv
+        next_part_id, next_offset, next_seq, snapshot_seq, er_flags
     ) = struct.unpack_from("<IQQQIQQQQI", buf, off)
     off += 68
+    has_kv = bool(er_flags & ER_FLAG_HAS_KV)
     rows = []
     for _ in range(count):
         seq, ts_ms, level, event_type, idem = struct.unpack_from("<QqBIQ", buf, off)
@@ -79,6 +89,41 @@ def _unpack_ext_rows(buf: bytes, off: int) -> dict:
         }
         for name in ROW_EXT_STRS:
             row[name], off = _unpack_str(buf, off)
+        if has_kv:
+            (kv_count,) = struct.unpack_from("<H", buf, off)
+            off += 2
+            kv_map = {}
+            for _ in range(kv_count):
+                key, off = _unpack_str(buf, off)
+                (ktype,) = struct.unpack_from("<B", buf, off)
+                off += 1
+                if ktype == VAL_INT64:
+                    (val,) = struct.unpack_from("<q", buf, off)
+                    off += 8
+                elif ktype == VAL_UINT64:
+                    (val,) = struct.unpack_from("<Q", buf, off)
+                    off += 8
+                elif ktype == VAL_DOUBLE:
+                    (val,) = struct.unpack_from("<d", buf, off)
+                    off += 8
+                elif ktype == VAL_STRING:
+                    (dlen,) = struct.unpack_from("<I", buf, off)
+                    off += 4
+                    if off + dlen > len(buf):
+                        raise ValueError("truncated kv string in VIPC payload")
+                    val = buf[off:off + dlen].decode("utf-8", errors="replace")
+                    off += dlen
+                elif ktype == VAL_BYTES:
+                    (dlen,) = struct.unpack_from("<I", buf, off)
+                    off += 4
+                    if off + dlen > len(buf):
+                        raise ValueError("truncated kv bytes in VIPC payload")
+                    val = buf[off:off + dlen]
+                    off += dlen
+                else:
+                    raise ValueError(f"unknown kv value type: {ktype}")
+                kv_map[key or ""] = val
+            row["kv"] = kv_map
         rows.append(row)
     return {
         "kind": "rows",
@@ -213,7 +258,7 @@ class VireoClient:
         (seq,) = struct.unpack_from("<Q", extra, 0)
         return seq
 
-    def sql(self, statement: str, params: list | None = None) -> dict:
+    def sql(self, statement: str, params: list | None = None, include_kv: bool = False) -> dict:
         params = params or []
         parts = [_pack_str(statement), struct.pack("<I", len(params))]
         for p in params:
@@ -230,7 +275,8 @@ class VireoClient:
                 parts.append(struct.pack("<B", PARAM_STRING) + _pack_str(p))
             else:
                 raise TypeError(f"unsupported SQL param type: {type(p).__name__}")
-        status, extra = self._rpc(OP_SQL, b"".join(parts))
+        op = OP_SQL_EX if include_kv else OP_SQL
+        status, extra = self._rpc(op, b"".join(parts))
         if status != 0:
             raise RuntimeError(f"vireo sql error: {status}")
         (kind,) = struct.unpack_from("<I", extra, 0)
@@ -320,10 +366,13 @@ if __name__ == "__main__":
             [1762100004000, 3, 504, "py-gw", "kv via python", "prod", 8443],
         )
         assert ins_kv["inserted_seq"] == 4
-        kv_env = kclient.sql("SELECT * FROM audit WHERE kv('env') = ?", ["prod"])
+        kv_env = kclient.sql("SELECT * FROM audit WHERE kv('env') = ?", ["prod"], include_kv=True)
         assert len(kv_env["rows"]) == 1 and kv_env["rows"][0]["event_type"] == 504
-        kv_port = kclient.sql("SELECT * FROM audit WHERE kv('port') >= ?", [8000])
-        assert len(kv_port["rows"]) == 1 and kv_port["rows"][0]["event_type"] == 504
+        assert kv_env["rows"][0]["kv"] == {"env": "prod", "port": 8443}, kv_env["rows"][0]["kv"]
+        kv_legacy = kclient.sql("SELECT * FROM audit WHERE kv('env') = ?", ["prod"], include_kv=False)
+        assert len(kv_legacy["rows"]) == 1 and "kv" not in kv_legacy["rows"][0]
+        kv_port = kclient.sql("SELECT * FROM audit WHERE kv('port') >= ?", [8000], include_kv=True)
+        assert len(kv_port["rows"]) == 1 and kv_port["rows"][0]["kv"]["port"] == 8443
         kv_rejected = False
         try:
             kclient.sql("SELECT * FROM audit WHERE kv('env') = ? AND kv('port') >= ?", ["prod", 8000])
@@ -333,4 +382,4 @@ if __name__ == "__main__":
         krows = kclient.sql("SELECT COUNT(*) FROM audit WHERE device_id = ?", ["py-gw"])
         assert krows["total_count"] == 4
         assert kclient.ping() == "0.3.0"
-    print(f"[PASS] Python VIPC client (short + keep-alive + kv) verified against vireodb {ver}")
+    print(f"[PASS] Python VIPC client (short + keep-alive + kv readback) verified against vireodb {ver}")

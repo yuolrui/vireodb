@@ -274,6 +274,78 @@ static void print_record_jsonl(const vireo_record_t *r, int redact) {
     fputs(",\"session_id\":", stdout); fprint_json_str(stdout, sess);
     fputs(",\"request_id\":", stdout); fprint_json_str(stdout, req);
     fputs(",\"message\":", stdout);    fprint_json_str(stdout, r->message);
+    if (r->extra_count > 0 && r->extras) {
+        fputs(",\"kv\":{", stdout);
+        for (uint16_t i = 0; i < r->extra_count; i++) {
+            const vireo_kv_t *kv = &r->extras[i];
+            if (i > 0) fputc(',', stdout);
+            /* Print key as JSON string (length-safe via manual escape). */
+            fputc('"', stdout);
+            for (uint32_t j = 0; j < kv->key_len; j++) {
+                unsigned char ch = (unsigned char)kv->key[j];
+                switch (ch) {
+                    case '"':  fputs("\\\"", stdout); break;
+                    case '\\': fputs("\\\\", stdout); break;
+                    case '\b': fputs("\\b", stdout);  break;
+                    case '\f': fputs("\\f", stdout);  break;
+                    case '\n': fputs("\\n", stdout);  break;
+                    case '\r': fputs("\\r", stdout);  break;
+                    case '\t': fputs("\\t", stdout);  break;
+                    default:
+                        if (ch < 0x20u) fprintf(stdout, "\\u%04x", (unsigned)ch);
+                        else fputc((int)ch, stdout);
+                        break;
+                }
+            }
+            fputs("\":", stdout);
+            switch (kv->type) {
+                case VIREO_VAL_INT64:
+                    printf("%lld", (long long)kv->i64);
+                    break;
+                case VIREO_VAL_UINT64:
+                    printf("%llu", (unsigned long long)kv->u64);
+                    break;
+                case VIREO_VAL_DOUBLE:
+                    if (kv->f64 == kv->f64 && kv->f64 <= 1e308 && kv->f64 >= -1e308) {
+                        printf("%.17g", kv->f64);
+                    } else {
+                        fputs("null", stdout);
+                    }
+                    break;
+                case VIREO_VAL_STRING:
+                    fputc('"', stdout);
+                    for (uint32_t j = 0; j < kv->data_len; j++) {
+                        unsigned char ch = kv->data[j];
+                        switch (ch) {
+                            case '"':  fputs("\\\"", stdout); break;
+                            case '\\': fputs("\\\\", stdout); break;
+                            case '\b': fputs("\\b", stdout);  break;
+                            case '\f': fputs("\\f", stdout);  break;
+                            case '\n': fputs("\\n", stdout);  break;
+                            case '\r': fputs("\\r", stdout);  break;
+                            case '\t': fputs("\\t", stdout);  break;
+                            default:
+                                if (ch < 0x20u) fprintf(stdout, "\\u%04x", (unsigned)ch);
+                                else fputc((int)ch, stdout);
+                                break;
+                        }
+                    }
+                    fputc('"', stdout);
+                    break;
+                case VIREO_VAL_BYTES:
+                    fputc('"', stdout);
+                    for (uint32_t j = 0; j < kv->data_len; j++) {
+                        printf("%02x", (unsigned)kv->data[j]);
+                    }
+                    fputc('"', stdout);
+                    break;
+                default:
+                    fputs("null", stdout);
+                    break;
+            }
+        }
+        fputc('}', stdout);
+    }
     puts("}");
 }
 

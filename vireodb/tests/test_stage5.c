@@ -1533,6 +1533,13 @@ static void test_sql_kv_and_ipc_keepalive(void) {
                               NULL, 0, &sres) == VIREO_OK);
     assert(sres.kind == VIREO_SQL_RES_ROWS && sres.rows.count == 1u);
     assert(sres.rows.records[0].event_type == 910u);
+    assert(sres.rows.records[0].extra_count == 2u && sres.rows.records[0].extras != NULL);
+    assert(strcmp(sres.rows.records[0].extras[0].key, "env") == 0 &&
+           sres.rows.records[0].extras[0].type == VIREO_VAL_STRING &&
+           strcmp((const char *)sres.rows.records[0].extras[0].data, "canary") == 0);
+    assert(strcmp(sres.rows.records[0].extras[1].key, "port") == 0 &&
+           sres.rows.records[0].extras[1].type == VIREO_VAL_INT64 &&
+           sres.rows.records[0].extras[1].i64 == 9443);
     vireo_sql_free_result(&sres);
 
     assert(vireo_ipc_conn_sql(conn,
@@ -1540,7 +1547,44 @@ static void test_sql_kv_and_ipc_keepalive(void) {
                               NULL, 0, &sres) == VIREO_OK);
     assert(sres.kind == VIREO_SQL_RES_ROWS && sres.rows.count == 1u);
     assert(sres.rows.records[0].event_type == 910u);
+    assert(sres.rows.records[0].extra_count == 2u);
     vireo_sql_free_result(&sres);
+
+    /* Round-trip all 5 vireo_val_type_t types through IPC query. */
+    static const uint8_t k_raw[3] = {0xde, 0xad, 0xbe};
+    vireo_kv_t all_kv[5];
+    memset(all_kv, 0, sizeof(all_kv));
+    all_kv[0].key = "i"; all_kv[0].key_len = 1; all_kv[0].type = VIREO_VAL_INT64;  all_kv[0].i64 = -42;
+    all_kv[1].key = "u"; all_kv[1].key_len = 1; all_kv[1].type = VIREO_VAL_UINT64; all_kv[1].u64 = 18000000000000000000ULL;
+    all_kv[2].key = "d"; all_kv[2].key_len = 1; all_kv[2].type = VIREO_VAL_DOUBLE; all_kv[2].f64 = 3.25;
+    all_kv[3].key = "s"; all_kv[3].key_len = 1; all_kv[3].type = VIREO_VAL_STRING; all_kv[3].data = (const uint8_t *)"ok"; all_kv[3].data_len = 2;
+    all_kv[4].key = "b"; all_kv[4].key_len = 1; all_kv[4].type = VIREO_VAL_BYTES;  all_kv[4].data = k_raw; all_kv[4].data_len = 3;
+    vireo_record_t t_rec;
+    memset(&t_rec, 0, sizeof(t_rec));
+    t_rec.ts_ms = 1762400005500LL;
+    t_rec.category = "audit";
+    t_rec.event_type = 915u;
+    t_rec.device_id = "kv-types";
+    t_rec.message = "all kv types";
+    t_rec.extras = all_kv;
+    t_rec.extra_count = 5u;
+    uint64_t tseq = 0;
+    assert(vireo_insert_ex(db, &t_rec, &tseq) == VIREO_OK && tseq == 5u);
+    assert(vireo_flush(db, 1) == VIREO_OK);
+
+    vireo_query_t tq;
+    memset(&tq, 0, sizeof(tq));
+    tq.category = "audit";
+    tq.device_id = "kv-types";
+    assert(vireo_ipc_conn_query(conn, &tq, &qres) == VIREO_OK);
+    assert(qres.count == 1u && qres.records[0].extra_count == 5u);
+    assert(qres.records[0].extras[0].type == VIREO_VAL_INT64 && qres.records[0].extras[0].i64 == -42);
+    assert(qres.records[0].extras[1].type == VIREO_VAL_UINT64 && qres.records[0].extras[1].u64 == 18000000000000000000ULL);
+    assert(qres.records[0].extras[2].type == VIREO_VAL_DOUBLE && qres.records[0].extras[2].f64 == 3.25);
+    assert(qres.records[0].extras[3].type == VIREO_VAL_STRING && strcmp((const char *)qres.records[0].extras[3].data, "ok") == 0);
+    assert(qres.records[0].extras[4].type == VIREO_VAL_BYTES && qres.records[0].extras[4].data_len == 3u &&
+           memcmp(qres.records[0].extras[4].data, k_raw, 3u) == 0);
+    vireo_free_result(&qres);
 
     assert(vireo_ipc_conn_sql(conn,
                               "INSERT INTO audit (ts_ms, kv('env'), kv('env')) VALUES (1762400006000, 'a', 'b')",
@@ -1560,14 +1604,14 @@ static void test_sql_kv_and_ipc_keepalive(void) {
     irec.action = "DENY";
     irec.message = "conn insert";
     uint64_t iseq = 0;
-    assert(vireo_ipc_conn_insert(conn, &irec, &iseq) == VIREO_OK && iseq == 5u);
+    assert(vireo_ipc_conn_insert(conn, &irec, &iseq) == VIREO_OK && iseq == 6u);
 
     assert(vireo_ipc_conn_query_recent(conn, "audit", 2, &qres) == VIREO_OK);
-    assert(qres.count == 2u && qres.records[0].seq == 5u);
+    assert(qres.count == 2u && qres.records[0].seq == 6u);
     vireo_free_result(&qres);
 
     vireo_stats_t cst;
-    assert(vireo_ipc_conn_stats(conn, &cst) == VIREO_OK && cst.write_count >= 5u);
+    assert(vireo_ipc_conn_stats(conn, &cst) == VIREO_OK && cst.write_count >= 6u);
 
     vireo_health_t ch;
     assert(vireo_ipc_conn_health(conn, &ch) == VIREO_OK && ch.status == VIREO_HEALTH_OK);

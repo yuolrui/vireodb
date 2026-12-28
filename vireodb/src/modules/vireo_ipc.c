@@ -40,7 +40,8 @@ enum {
     IPC_OP_HEALTH       = 5,
     IPC_OP_QUERY        = 6,
     IPC_OP_AGGREGATE    = 7,
-    IPC_OP_SQL          = 8
+    IPC_OP_SQL          = 8,
+    IPC_OP_SQL_EX       = 9
 };
 
 #define IPC_MAX_SQL_PARAMS 128u
@@ -210,7 +211,13 @@ enum {
     QF_KV_HAS_MIN_I64   = (1u << 6),
     QF_KV_HAS_MAX_I64   = (1u << 7),
     QF_INCLUDE_ARCHIVED = (1u << 8),
-    QF_USE_CURSOR       = (1u << 9)
+    QF_USE_CURSOR       = (1u << 9),
+    QF_INCLUDE_KV       = (1u << 10)
+};
+
+/* ExtendedRows response header flags (stored in reserved uint32 at offset 64). */
+enum {
+    ER_FLAG_HAS_KV      = (1u << 0)
 };
 
 typedef struct {
@@ -247,7 +254,7 @@ static size_t calc_query_wire_len(const vireo_query_t *q) {
            str_wire_len(q->kv_eq_str);
 }
 
-static int pack_query(uint8_t **p, uint8_t *end, const vireo_query_t *q) {
+static int pack_query(uint8_t **p, uint8_t *end, const vireo_query_t *q, int include_kv) {
     if ((size_t)(end - *p) < 88u) return VIREO_ERR_TOO_LARGE;
     uint32_t flags = 0;
     if (q->has_start_ts) flags |= QF_HAS_START_TS;
@@ -260,6 +267,7 @@ static int pack_query(uint8_t **p, uint8_t *end, const vireo_query_t *q) {
     if (q->kv_has_max_i64) flags |= QF_KV_HAS_MAX_I64;
     if (q->include_archived) flags |= QF_INCLUDE_ARCHIVED;
     if (q->use_cursor) flags |= QF_USE_CURSOR;
+    if (include_kv) flags |= QF_INCLUDE_KV;
 
     vireo_put_u32(*p, flags); *p += 4;
     vireo_put_u64(*p, (uint64_t)q->start_ts_ms); *p += 8;
@@ -291,8 +299,10 @@ static int pack_query(uint8_t **p, uint8_t *end, const vireo_query_t *q) {
     return VIREO_OK;
 }
 
-static int unpack_query(const uint8_t **p, const uint8_t *end, ipc_query_holder_t *h) {
+static int unpack_query(const uint8_t **p, const uint8_t *end,
+                        ipc_query_holder_t *h, int *out_include_kv) {
     memset(h, 0, sizeof(*h));
+    if (out_include_kv) *out_include_kv = 0;
     if ((size_t)(end - *p) < 88u) return VIREO_ERR_CORRUPT;
     uint32_t flags = vireo_get_u32(*p); *p += 4;
     h->q.has_start_ts = (flags & QF_HAS_START_TS) != 0;
@@ -305,6 +315,7 @@ static int unpack_query(const uint8_t **p, const uint8_t *end, ipc_query_holder_
     h->q.kv_has_max_i64 = (flags & QF_KV_HAS_MAX_I64) != 0;
     h->q.include_archived = (flags & QF_INCLUDE_ARCHIVED) != 0;
     h->q.use_cursor = (flags & QF_USE_CURSOR) != 0;
+    if (out_include_kv) *out_include_kv = (flags & QF_INCLUDE_KV) != 0;
 
     h->q.start_ts_ms = (int64_t)vireo_get_u64(*p); *p += 8;
     h->q.end_ts_ms = (int64_t)vireo_get_u64(*p); *p += 8;
@@ -348,16 +359,68 @@ static int unpack_query(const uint8_t **p, const uint8_t *end, ipc_query_holder_
     return VIREO_OK;
 }
 
+static int pack_kv_list(uint8_t **w, uint8_t *wend, const vireo_record_t *rec) {
+    if ((size_t)(wend - *w) < 2u) return VIREO_ERR_TOO_LARGE;
+    uint16_t cnt = (rec->extras && rec->extra_count <= VIREO_MAX_KV_COUNT)
+        ? rec->extra_count : 0u;
+    vireo_put_u16(*w, cnt); *w += 2;
+    for (uint16_t i = 0; i < cnt; i++) {
+        const vireo_kv_t *kv = &rec->extras[i];
+        if ((size_t)(wend - *w) < 4u + (size_t)kv->key_len + 1u) {
+            return VIREO_ERR_TOO_LARGE;
+        }
+        vireo_put_u32(*w, kv->key_len); *w += 4;
+        if (kv->key_len > 0 && kv->key) {
+            memcpy(*w, kv->key, kv->key_len);
+            *w += kv->key_len;
+        }
+        *(*w)++ = (uint8_t)kv->type;
+        switch (kv->type) {
+            case VIREO_VAL_INT64:
+                if ((size_t)(wend - *w) < 8u) return VIREO_ERR_TOO_LARGE;
+                vireo_put_u64(*w, (uint64_t)kv->i64); *w += 8;
+                break;
+            case VIREO_VAL_UINT64:
+                if ((size_t)(wend - *w) < 8u) return VIREO_ERR_TOO_LARGE;
+                vireo_put_u64(*w, kv->u64); *w += 8;
+                break;
+            case VIREO_VAL_DOUBLE: {
+                if ((size_t)(wend - *w) < 8u) return VIREO_ERR_TOO_LARGE;
+                uint64_t bits = 0;
+                memcpy(&bits, &kv->f64, 8);
+                vireo_put_u64(*w, bits); *w += 8;
+                break;
+            }
+            case VIREO_VAL_STRING:
+            case VIREO_VAL_BYTES:
+                if ((size_t)(wend - *w) < 4u + (size_t)kv->data_len) {
+                    return VIREO_ERR_TOO_LARGE;
+                }
+                vireo_put_u32(*w, kv->data_len); *w += 4;
+                if (kv->data_len > 0 && kv->data) {
+                    memcpy(*w, kv->data, kv->data_len);
+                    *w += kv->data_len;
+                }
+                break;
+            default:
+                return VIREO_ERR_INVALID_ARG;
+        }
+    }
+    return VIREO_OK;
+}
+
 static int pack_result_rows_into(uint8_t *buf, size_t cap,
                                  const vireo_result_t *res,
                                  int extended,
+                                 int include_kv,
                                  uint32_t *out_len) {
     size_t hdr_len = extended ? 68u : 4u;
     if (cap < hdr_len) return VIREO_ERR_TOO_LARGE;
+    int emit_kv = (extended && include_kv);
     uint8_t *w = buf + hdr_len;
     uint8_t *wend = buf + cap;
     uint32_t packed = 0;
-    size_t min_row = extended ? (29u + 11u * 4u) : (21u + 4u * 4u);
+    size_t min_row = extended ? (29u + 11u * 4u + (emit_kv ? 2u : 0u)) : (21u + 4u * 4u);
 
     for (size_t i = 0; i < res->count; i++) {
         uint8_t *save = w;
@@ -379,7 +442,8 @@ static int pack_result_rows_into(uint8_t *buf, size_t cap,
                 put_str(&w, wend, rec->user) != VIREO_OK ||
                 put_str(&w, wend, rec->session_id) != VIREO_OK ||
                 put_str(&w, wend, rec->request_id) != VIREO_OK ||
-                put_str(&w, wend, rec->message) != VIREO_OK) {
+                put_str(&w, wend, rec->message) != VIREO_OK ||
+                (emit_kv && pack_kv_list(&w, wend, rec) != VIREO_OK)) {
                 w = save;
                 break;
             }
@@ -406,7 +470,7 @@ static int pack_result_rows_into(uint8_t *buf, size_t cap,
         vireo_put_u64(h, res->next_offset); h += 8;
         vireo_put_u64(h, res->next_seq); h += 8;
         vireo_put_u64(h, res->snapshot_seq); h += 8;
-        vireo_put_u32(h, 0u);
+        vireo_put_u32(h, emit_kv ? ER_FLAG_HAS_KV : 0u);
     } else {
         vireo_put_u32(buf, packed);
     }
@@ -422,6 +486,12 @@ static int unpack_result_rows(const uint8_t *data, uint32_t len,
     if (!data || len < hdr_len) return VIREO_ERR_CORRUPT;
 
     uint32_t count = vireo_get_u32(data);
+    int has_kv = 0;
+    if (extended) {
+        uint32_t er_flags = vireo_get_u32(data + 64u);
+        has_kv = (er_flags & ER_FLAG_HAS_KV) != 0u;
+        min_row += has_kv ? 2u : 0u;
+    }
     if (count > ((size_t)len - hdr_len) / min_row) return VIREO_ERR_CORRUPT;
     if (extended) {
         const uint8_t *h = data + 4u;
@@ -474,7 +544,56 @@ static int unpack_result_rows(const uint8_t *data, uint32_t len,
             return VIREO_ERR_CORRUPT;
         }
 
-        size_t total = 1u;
+        uint16_t kv_count = 0;
+        const uint8_t *kv_start = r;
+        size_t kv_arena_bytes = 0;
+        if (has_kv) {
+            if ((size_t)(rend - r) < 2u) {
+                for (size_t s = 0; s < nstrs; s++) free(strs[s]);
+                vireo_free_result(result);
+                return VIREO_ERR_CORRUPT;
+            }
+            kv_count = vireo_get_u16(r); r += 2;
+            if (kv_count > VIREO_MAX_KV_COUNT) {
+                for (size_t s = 0; s < nstrs; s++) free(strs[s]);
+                vireo_free_result(result);
+                return VIREO_ERR_CORRUPT;
+            }
+            kv_start = r;
+            kv_arena_bytes = (size_t)kv_count * sizeof(vireo_kv_t);
+            const uint8_t *scan = kv_start;
+            for (uint16_t k = 0; k < kv_count; k++) {
+                if ((size_t)(rend - scan) < 4u) { ok = 0; break; }
+                uint32_t klen = vireo_get_u32(scan); scan += 4;
+                if ((size_t)(rend - scan) < (size_t)klen + 1u) { ok = 0; break; }
+                scan += klen;
+                kv_arena_bytes += (size_t)klen + 1u;
+                uint8_t ktype = *scan++;
+                if (ktype == VIREO_VAL_INT64 || ktype == VIREO_VAL_UINT64 || ktype == VIREO_VAL_DOUBLE) {
+                    if ((size_t)(rend - scan) < 8u) { ok = 0; break; }
+                    scan += 8;
+                } else if (ktype == VIREO_VAL_STRING || ktype == VIREO_VAL_BYTES) {
+                    if ((size_t)(rend - scan) < 4u) { ok = 0; break; }
+                    uint32_t dlen = vireo_get_u32(scan); scan += 4;
+                    if ((size_t)(rend - scan) < (size_t)dlen) { ok = 0; break; }
+                    scan += dlen;
+                    if (dlen > 0 || ktype == VIREO_VAL_STRING) {
+                        kv_arena_bytes += (size_t)dlen + (ktype == VIREO_VAL_STRING ? 1u : 0u);
+                    }
+                } else {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (!ok) {
+                for (size_t s = 0; s < nstrs; s++) free(strs[s]);
+                vireo_free_result(result);
+                return VIREO_ERR_CORRUPT;
+            }
+            r = scan;
+        }
+
+        size_t total = kv_arena_bytes + 1u;
         for (size_t s = 0; s < nstrs; s++) {
             if (strs[s]) total += strlen(strs[s]) + 1u;
         }
@@ -485,6 +604,53 @@ static int unpack_result_rows(const uint8_t *data, uint32_t len,
             return VIREO_ERR_NO_MEMORY;
         }
         char *ap = arena;
+        /* Keep vireo_kv_t array at offset 0 of arena for guaranteed max alignment. */
+        if (kv_count > 0) {
+            vireo_kv_t *kvs = (vireo_kv_t *)ap;
+            ap += (size_t)kv_count * sizeof(vireo_kv_t);
+            const uint8_t *kp = kv_start;
+            for (uint16_t k = 0; k < kv_count; k++) {
+                uint32_t klen = vireo_get_u32(kp); kp += 4;
+                if (klen > 0) memcpy(ap, kp, klen);
+                ap[klen] = '\0';
+                kvs[k].key = ap;
+                kvs[k].key_len = klen;
+                ap += (size_t)klen + 1u;
+                kp += klen;
+
+                uint8_t ktype = *kp++;
+                kvs[k].type = (vireo_val_type_t)ktype;
+                kvs[k].i64 = 0;
+                kvs[k].u64 = 0;
+                kvs[k].f64 = 0.0;
+                kvs[k].data = NULL;
+                kvs[k].data_len = 0;
+                if (ktype == VIREO_VAL_INT64) {
+                    kvs[k].i64 = (int64_t)vireo_get_u64(kp); kp += 8;
+                } else if (ktype == VIREO_VAL_UINT64) {
+                    kvs[k].u64 = vireo_get_u64(kp); kp += 8;
+                } else if (ktype == VIREO_VAL_DOUBLE) {
+                    uint64_t bits = vireo_get_u64(kp); kp += 8;
+                    memcpy(&kvs[k].f64, &bits, 8);
+                } else if (ktype == VIREO_VAL_STRING || ktype == VIREO_VAL_BYTES) {
+                    uint32_t dlen = vireo_get_u32(kp); kp += 4;
+                    if (ktype == VIREO_VAL_STRING) {
+                        if (dlen > 0) memcpy(ap, kp, dlen);
+                        ap[dlen] = '\0';
+                        kvs[k].data = (const uint8_t *)ap;
+                        ap += (size_t)dlen + 1u;
+                    } else if (dlen > 0) {
+                        memcpy(ap, kp, dlen);
+                        kvs[k].data = (const uint8_t *)ap;
+                        ap += dlen;
+                    }
+                    kvs[k].data_len = dlen;
+                    kp += dlen;
+                }
+            }
+            rec->extras = kvs;
+            rec->extra_count = kv_count;
+        }
         const char *ptrs[11];
         for (size_t s = 0; s < nstrs; s++) {
             if (strs[s]) {
@@ -698,7 +864,7 @@ static int handle_client_frame(vireo_ipc_server *srv, int cfd) {
                 break;
             }
             uint32_t packed_len = 0;
-            int perr = pack_result_rows_into(buf, cap, &res, 0, &packed_len);
+            int perr = pack_result_rows_into(buf, cap, &res, 0, 0, &packed_len);
             vireo_free_result(&res);
             if (perr == VIREO_OK) {
                 rep_err = send_status_reply(cfd, op, VIREO_OK, buf, packed_len);
@@ -728,7 +894,8 @@ static int handle_client_frame(vireo_ipc_server *srv, int cfd) {
             const uint8_t *p = body;
             const uint8_t *end = body + body_len;
             ipc_query_holder_t qh;
-            int uerr = unpack_query(&p, end, &qh);
+            int include_kv = 0;
+            int uerr = unpack_query(&p, end, &qh, &include_kv);
             if (uerr != VIREO_OK) {
                 rep_err = send_status_reply(cfd, op, uerr, NULL, 0);
                 break;
@@ -755,7 +922,7 @@ static int handle_client_frame(vireo_ipc_server *srv, int cfd) {
                 break;
             }
             uint32_t packed_len = 0;
-            int perr = pack_result_rows_into(buf, cap, &res, 1, &packed_len);
+            int perr = pack_result_rows_into(buf, cap, &res, 1, include_kv, &packed_len);
             vireo_free_result(&res);
             if (perr == VIREO_OK) {
                 rep_err = send_status_reply(cfd, op, VIREO_OK, buf, packed_len);
@@ -775,7 +942,7 @@ static int handle_client_frame(vireo_ipc_server *srv, int cfd) {
             uint32_t gb = vireo_get_u32(p); p += 4;
             uint64_t bms = vireo_get_u64(p); p += 8;
             ipc_query_holder_t qh;
-            int uerr = unpack_query(&p, end, &qh);
+            int uerr = unpack_query(&p, end, &qh, NULL);
             if (uerr != VIREO_OK) {
                 rep_err = send_status_reply(cfd, op, uerr, NULL, 0);
                 break;
@@ -817,7 +984,9 @@ static int handle_client_frame(vireo_ipc_server *srv, int cfd) {
             free(buf);
             break;
         }
-        case IPC_OP_SQL: {
+        case IPC_OP_SQL:
+        case IPC_OP_SQL_EX: {
+            int emit_kv = (op == IPC_OP_SQL_EX);
             if (!body || body_len < 8u) {
                 rep_err = send_status_reply(cfd, op, VIREO_ERR_INVALID_ARG, NULL, 0);
                 break;
@@ -910,7 +1079,7 @@ static int handle_client_frame(vireo_ipc_server *srv, int cfd) {
             uint32_t payload_len = 0;
             int perr = VIREO_OK;
             if (sres.kind == VIREO_SQL_RES_ROWS) {
-                perr = pack_result_rows_into(buf + 4u, cap - 4u, &sres.rows, 1, &payload_len);
+                perr = pack_result_rows_into(buf + 4u, cap - 4u, &sres.rows, 1, emit_kv, &payload_len);
             } else if (sres.kind == VIREO_SQL_RES_AGG) {
                 perr = pack_agg_result_into(buf + 4u, cap - 4u, &sres.agg, &payload_len);
             } else if (sres.kind == VIREO_SQL_RES_INSERT) {
@@ -1516,7 +1685,7 @@ static int query_impl(vireo_ipc_conn *conn,
     uint8_t *req = (uint8_t *)malloc(cap);
     if (!req) return VIREO_ERR_NO_MEMORY;
     uint8_t *p = req;
-    int err = pack_query(&p, req + cap, query);
+    int err = pack_query(&p, req + cap, query, 1);
     if (err != VIREO_OK) {
         free(req);
         return err;
@@ -1566,7 +1735,7 @@ static int aggregate_impl(vireo_ipc_conn *conn,
     uint8_t *p = req;
     vireo_put_u32(p, (uint32_t)agg->group_by); p += 4;
     vireo_put_u64(p, agg->bucket_ms); p += 8;
-    int err = pack_query(&p, req + cap, &agg->filter);
+    int err = pack_query(&p, req + cap, &agg->filter, 0);
     if (err != VIREO_OK) {
         free(req);
         return err;
@@ -1665,7 +1834,7 @@ static int sql_impl(vireo_ipc_conn *conn,
     int status = 0;
     uint8_t *extra = NULL;
     uint32_t extra_len = 0;
-    err = conn_or_path_rpc(conn, socket_path, IPC_OP_SQL, req, (uint32_t)(p - req),
+    err = conn_or_path_rpc(conn, socket_path, IPC_OP_SQL_EX, req, (uint32_t)(p - req),
                            &status, &extra, &extra_len);
     free(req);
     if (err != VIREO_OK) return err;

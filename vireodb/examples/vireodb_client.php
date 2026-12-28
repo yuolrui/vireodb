@@ -25,6 +25,15 @@ class VireoClient
     private const OP_INSERT = 2;
     private const OP_QUERY_RECENT = 3;
     private const OP_SQL = 8;
+    private const OP_SQL_EX = 9;
+
+    private const ER_FLAG_HAS_KV = 1;
+
+    private const VAL_INT64 = 1;
+    private const VAL_UINT64 = 2;
+    private const VAL_DOUBLE = 3;
+    private const VAL_STRING = 4;
+    private const VAL_BYTES = 5;
 
     private const PARAM_NULL = 0;
     private const PARAM_INT64 = 1;
@@ -111,7 +120,7 @@ class VireoClient
         return unpack('Pseq', $extra, 0)['seq'];
     }
 
-    public function sql(string $statement, array $params = []): array
+    public function sql(string $statement, array $params = [], bool $includeKv = false): array
     {
         $body = self::packStr($statement) . pack('V', count($params));
         foreach ($params as $p) {
@@ -130,7 +139,8 @@ class VireoClient
             }
         }
 
-        [$status, $extra] = $this->rpc(self::OP_SQL, $body);
+        $op = $includeKv ? self::OP_SQL_EX : self::OP_SQL;
+        [$status, $extra] = $this->rpc($op, $body);
         if ($status !== 0) {
             throw new RuntimeException("VireoDB sql error: {$status}");
         }
@@ -247,6 +257,7 @@ class VireoClient
             $off
         );
         $off += 68;
+        $hasKv = ($hdr['resv'] & self::ER_FLAG_HAS_KV) !== 0;
         $rows = [];
         for ($i = 0; $i < $hdr['count']; $i++) {
             $r = unpack('Pseq/qts_ms/Clevel/Vevent_type/Pidem', $buf, $off);
@@ -260,6 +271,38 @@ class VireoClient
             ];
             foreach (self::ROW_EXT_STRS as $name) {
                 [$row[$name], $off] = self::unpackStr($buf, $off);
+            }
+            if ($hasKv) {
+                $kvCount = unpack('vcnt', $buf, $off)['cnt'];
+                $off += 2;
+                $kvMap = [];
+                for ($k = 0; $k < $kvCount; $k++) {
+                    [$key, $off] = self::unpackStr($buf, $off);
+                    $ktype = unpack('Ct', $buf, $off)['t'];
+                    $off += 1;
+                    if ($ktype === self::VAL_INT64) {
+                        $val = unpack('qv', $buf, $off)['v'];
+                        $off += 8;
+                    } elseif ($ktype === self::VAL_UINT64) {
+                        $val = unpack('Pv', $buf, $off)['v'];
+                        $off += 8;
+                    } elseif ($ktype === self::VAL_DOUBLE) {
+                        $val = unpack('ev', $buf, $off)['v'];
+                        $off += 8;
+                    } elseif ($ktype === self::VAL_STRING || $ktype === self::VAL_BYTES) {
+                        $dlen = unpack('Vlen', $buf, $off)['len'];
+                        $off += 4;
+                        if ($off + $dlen > strlen($buf)) {
+                            throw new RuntimeException('Truncated kv value in VIPC payload');
+                        }
+                        $val = $dlen > 0 ? substr($buf, $off, $dlen) : '';
+                        $off += $dlen;
+                    } else {
+                        throw new RuntimeException("Unknown kv value type: {$ktype}");
+                    }
+                    $kvMap[$key ?? ''] = $val;
+                }
+                $row['kv'] = $kvMap;
             }
             $rows[] = $row;
         }
