@@ -1,7 +1,12 @@
 #ifndef VIREO_OS_H
 #define VIREO_OS_H
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "vireodb.h"
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -14,8 +19,24 @@ typedef struct vireo_logger {
     uint64_t rate_window_ms;
     _Atomic uint64_t suppressed;
     _Atomic int64_t last_emit_ms;
+
+    /* Optional rotating log file */
+    pthread_mutex_t file_mu;
+    int file_mu_init;
+    int log_fd;
+    char log_path[VIREO_MAX_PATH_LEN];
+    uint64_t log_max_bytes;
+    uint32_t log_max_files;
+    uint32_t log_file_mode;
+    uint64_t log_bytes;
 } vireo_logger_t;
 
+int vireo_log_open_file(vireo_logger_t *logger,
+                        const char *path,
+                        uint64_t max_bytes,
+                        uint32_t max_files,
+                        uint32_t file_mode);
+void vireo_log_close_file(vireo_logger_t *logger);
 void vireo_log_emit(vireo_logger_t *logger, vireo_log_level_t level, const char *fmt, ...);
 
 /* Time helpers */

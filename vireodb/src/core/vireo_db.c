@@ -878,20 +878,28 @@ int vireo_internal_open(const char *path, const vireo_config_t *config, vireo_db
     db->logger.level = cfg.log_level;
     db->logger.cb = cfg.log_cb;
     db->logger.user_data = cfg.log_user_data;
-    db->logger.rate_window_ms = 200;
+    db->logger.rate_window_ms = cfg.log_rate_window_ms > 0 ? cfg.log_rate_window_ms : 200u;
+    db->logger.log_fd = -1;
     db->read_only = (cfg.open_flags & (VIREO_OPEN_READ_ONLY | VIREO_OPEN_SALVAGE_MODE)) ? 1 : 0;
     db->hash_chain_enabled = (cfg.open_flags & VIREO_OPEN_HASH_CHAIN) ? 1 : 0;
 
     int err = vireo_os_join_path(db->tmp_dir, sizeof(db->tmp_dir), path, "tmp");
     if (err != VIREO_OK) { free(db); return err; }
 
+    if (cfg.log_file_path && cfg.log_file_path[0]) {
+        err = vireo_log_open_file(&db->logger, cfg.log_file_path,
+                                  cfg.log_max_bytes, cfg.log_max_files, cfg.file_mode);
+        if (err != VIREO_OK) { free(db); return err; }
+    }
+
     err = vireo_mem_init(&db->mem, cfg.max_memory_bytes);
-    if (err != VIREO_OK) { free(db); return err; }
+    if (err != VIREO_OK) { vireo_log_close_file(&db->logger); free(db); return err; }
     err = vireo_cache_init(&db->cache, &db->mem, cfg.page_cache_bytes);
-    if (err != VIREO_OK) { vireo_mem_destroy(&db->mem); free(db); return err; }
+    if (err != VIREO_OK) { vireo_mem_destroy(&db->mem); vireo_log_close_file(&db->logger); free(db); return err; }
     if (pthread_rwlock_init(&db->meta_rwlock, NULL) != 0) {
         vireo_cache_destroy(&db->cache);
         vireo_mem_destroy(&db->mem);
+        vireo_log_close_file(&db->logger);
         free(db);
         return VIREO_ERR_INTERNAL;
     }
@@ -899,6 +907,7 @@ int vireo_internal_open(const char *path, const vireo_config_t *config, vireo_db
         pthread_rwlock_destroy(&db->meta_rwlock);
         vireo_cache_destroy(&db->cache);
         vireo_mem_destroy(&db->mem);
+        vireo_log_close_file(&db->logger);
         free(db);
         return VIREO_ERR_INTERNAL;
     }
@@ -1245,6 +1254,7 @@ fail:
     vireo_guard_zeroize(&db->cfg.encryption_key, sizeof(db->cfg.encryption_key));
     vireo_cache_destroy(&db->cache);
     vireo_mem_destroy(&db->mem);
+    vireo_log_close_file(&db->logger);
     free(db);
     return err;
 }
@@ -1284,6 +1294,7 @@ int vireo_internal_close(vireo_db *db) {
     vireo_guard_zeroize(&db->cfg.encryption_key, sizeof(db->cfg.encryption_key));
     vireo_cache_destroy(&db->cache);
     vireo_mem_destroy(&db->mem);
+    vireo_log_close_file(&db->logger);
     free(db);
     return flush_err;
 }

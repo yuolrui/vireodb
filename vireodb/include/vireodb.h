@@ -182,6 +182,12 @@ typedef struct vireo_config {
     /* Optional built-in background worker (0/0 = disabled, manual calls only) */
     uint32_t bg_maint_interval_ms;       /* vireo.bg_maint_interval_ms (default 0) */
     int bg_auto_flush;                   /* vireo.bg_auto_flush (default 0) */
+
+    /* Optional rotating database self-log file (NULL = disabled) */
+    const char *log_file_path;           /* vireo.log_file_path */
+    uint64_t log_max_bytes;              /* vireo.log_max_bytes (default 256 KiB) */
+    uint32_t log_max_files;              /* vireo.log_max_files (default 3, max 16) */
+    uint64_t log_rate_window_ms;         /* vireo.log_rate_window_ms (default 200 ms) */
 } vireo_config_t;
 
 /* Extensible key-value value types */

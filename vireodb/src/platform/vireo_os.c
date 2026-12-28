@@ -28,6 +28,87 @@ static const char *vireo_level_str(vireo_log_level_t level) {
     }
 }
 
+static void log_rotate_locked(vireo_logger_t *logger) {
+    if (logger->log_fd >= 0) {
+        (void)close(logger->log_fd);
+        logger->log_fd = -1;
+    }
+    char src[VIREO_MAX_PATH_LEN + 16];
+    char dst[VIREO_MAX_PATH_LEN + 16];
+
+    for (uint32_t i = logger->log_max_files; i >= 1u; i--) {
+        int dn = snprintf(dst, sizeof(dst), "%s.%u", logger->log_path, (unsigned)i);
+        if (dn < 0 || (size_t)dn >= sizeof(dst)) continue;
+        if (i == logger->log_max_files) {
+            (void)unlink(dst);
+        }
+        if (i == 1u) {
+            (void)rename(logger->log_path, dst);
+        } else {
+            int sn = snprintf(src, sizeof(src), "%s.%u", logger->log_path, (unsigned)(i - 1u));
+            if (sn > 0 && (size_t)sn < sizeof(src)) {
+                (void)rename(src, dst);
+            }
+        }
+    }
+
+    int fd = open(logger->log_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND,
+                  (mode_t)(logger->log_file_mode ? logger->log_file_mode : 0600u));
+    logger->log_fd = fd;
+    logger->log_bytes = 0u;
+}
+
+int vireo_log_open_file(vireo_logger_t *logger,
+                        const char *path,
+                        uint64_t max_bytes,
+                        uint32_t max_files,
+                        uint32_t file_mode) {
+    if (!logger || !path || !vireo_os_path_is_safe(path)) return VIREO_ERR_INVALID_ARG;
+    size_t plen = strlen(path);
+    if (plen == 0 || plen >= sizeof(logger->log_path)) return VIREO_ERR_TOO_LARGE;
+
+    if (logger->file_mu_init) vireo_log_close_file(logger);
+
+    uint32_t mode = file_mode ? file_mode : 0600u;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, (mode_t)mode);
+    if (fd < 0) return vireo_os_errno_to_vireo(errno);
+
+    struct stat st;
+    uint64_t cur_sz = 0;
+    if (fstat(fd, &st) == 0 && st.st_size > 0) cur_sz = (uint64_t)st.st_size;
+
+    if (pthread_mutex_init(&logger->file_mu, NULL) != 0) {
+        (void)close(fd);
+        return VIREO_ERR_INTERNAL;
+    }
+    logger->file_mu_init = 1;
+    logger->log_fd = fd;
+    memcpy(logger->log_path, path, plen + 1u);
+    logger->log_max_bytes = max_bytes > 0 ? max_bytes : (256u * 1024u);
+    if (max_files == 0) max_files = 3u;
+    if (max_files > 16u) max_files = 16u;
+    logger->log_max_files = max_files;
+    logger->log_file_mode = mode;
+    logger->log_bytes = cur_sz;
+    return VIREO_OK;
+}
+
+void vireo_log_close_file(vireo_logger_t *logger) {
+    if (!logger) return;
+    if (logger->file_mu_init) {
+        pthread_mutex_lock(&logger->file_mu);
+        if (logger->log_fd >= 0) {
+            (void)close(logger->log_fd);
+            logger->log_fd = -1;
+        }
+        pthread_mutex_unlock(&logger->file_mu);
+        pthread_mutex_destroy(&logger->file_mu);
+        logger->file_mu_init = 0;
+    } else {
+        logger->log_fd = -1;
+    }
+}
+
 void vireo_log_emit(vireo_logger_t *logger, vireo_log_level_t level, const char *fmt, ...) {
     if (!fmt) return;
     if (logger && level < logger->level) return;
@@ -59,9 +140,33 @@ void vireo_log_emit(vireo_logger_t *logger, vireo_log_level_t level, const char 
         snprintf(line, sizeof(line), "[vireo][%s] %s", vireo_level_str(level), body);
     }
 
+    int wrote_file = 0;
+    if (logger && logger->file_mu_init) {
+        char fline[640];
+        int fn = snprintf(fline, sizeof(fline), "%lld %s\n",
+                          (long long)vireo_os_now_utc_ms(), line);
+        if (fn > 0) {
+            size_t flen = (size_t)fn >= sizeof(fline) ? sizeof(fline) - 1u : (size_t)fn;
+            pthread_mutex_lock(&logger->file_mu);
+            if (logger->log_fd >= 0 && logger->log_max_bytes > 0 &&
+                logger->log_bytes > 0 &&
+                logger->log_bytes + flen > logger->log_max_bytes) {
+                log_rotate_locked(logger);
+            }
+            if (logger->log_fd >= 0) {
+                ssize_t wn = write(logger->log_fd, fline, flen);
+                if (wn > 0) {
+                    logger->log_bytes += (uint64_t)wn;
+                    wrote_file = 1;
+                }
+            }
+            pthread_mutex_unlock(&logger->file_mu);
+        }
+    }
+
     if (logger && logger->cb) {
         logger->cb(level, line, logger->user_data);
-    } else if (level >= VIREO_LOG_WARN) {
+    } else if (!wrote_file && level >= VIREO_LOG_WARN) {
         fprintf(stderr, "%s\n", line);
     }
 }

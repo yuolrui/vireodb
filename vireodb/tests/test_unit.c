@@ -238,6 +238,50 @@ static void test_index_and_atomic_backup(void) {
     printf("[PASS] test_index_and_atomic_backup\n");
 }
 
+static void test_log_file_rotation(void) {
+    const char *lp = "/tmp/vireo_ut_self.log";
+    const char *lp1 = "/tmp/vireo_ut_self.log.1";
+    const char *lp2 = "/tmp/vireo_ut_self.log.2";
+    const char *lp3 = "/tmp/vireo_ut_self.log.3";
+    (void)vireo_os_unlink(lp);
+    (void)vireo_os_unlink(lp1);
+    (void)vireo_os_unlink(lp2);
+    (void)vireo_os_unlink(lp3);
+
+    vireo_logger_t lg;
+    memset(&lg, 0, sizeof(lg));
+    lg.level = VIREO_LOG_INFO;
+    lg.log_fd = -1;
+    lg.rate_window_ms = 0u;
+
+    assert(vireo_log_open_file(&lg, "/tmp/../tmp/bad.log", 256u, 2u, 0600u) == VIREO_ERR_INVALID_ARG);
+    assert(vireo_log_open_file(&lg, lp, 256u, 2u, 0600u) == VIREO_OK);
+
+    for (int i = 0; i < 20; i++) {
+        vireo_log_emit(&lg, VIREO_LOG_INFO, "rotation test message number=%02d payload=abcdefghijklmnopqrstuvwxyz", i);
+    }
+    vireo_log_close_file(&lg);
+
+    assert(vireo_os_file_exists(lp));
+    assert(vireo_os_file_exists(lp1));
+    assert(vireo_os_file_exists(lp2));
+    assert(!vireo_os_file_exists(lp3));
+
+    uint64_t sz = 0;
+    assert(vireo_os_file_size(lp, &sz) == VIREO_OK && sz > 0 && sz <= 256u);
+
+    uint8_t *buf = NULL;
+    size_t blen = 0;
+    assert(vireo_os_read_file_all(lp, &buf, &blen, 1024u) == VIREO_OK);
+    assert(strstr((const char *)buf, "[vireo][INFO]") != NULL);
+    free(buf);
+
+    (void)vireo_os_unlink(lp);
+    (void)vireo_os_unlink(lp1);
+    (void)vireo_os_unlink(lp2);
+    printf("[PASS] test_log_file_rotation\n");
+}
+
 int main(void) {
     test_crc_and_sha256();
     test_record_codec_and_bounds();
@@ -245,6 +289,7 @@ int main(void) {
     test_lz_roundtrip();
     test_path_safety_and_bloom();
     test_index_and_atomic_backup();
+    test_log_file_rotation();
     printf("All unit tests passed.\n");
     return 0;
 }
