@@ -1516,6 +1516,62 @@ static void test_sql_kv_and_ipc_keepalive(void) {
         vireo_sql_free_result(&sres);
     }
 
+    /* SQL INSERT INTO with kv('key') columns (literal + bound params) + duplicate/NULL rejection. */
+    vireo_sql_param_t ikp[2];
+    memset(ikp, 0, sizeof(ikp));
+    ikp[0].type = VIREO_SQL_PARAM_STRING; ikp[0].str = "canary";
+    ikp[1].type = VIREO_SQL_PARAM_INT64;  ikp[1].i64 = 9443;
+    assert(vireo_ipc_conn_sql(conn,
+                              "INSERT INTO audit (ts_ms, event_type, device_id, message, kv('env'), kv('port')) "
+                              "VALUES (1762400005000, 910, 'kv-sql', 'inserted via sql kv', ?, ?)",
+                              ikp, 2, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_INSERT && sres.inserted_seq == 4u);
+    vireo_sql_free_result(&sres);
+
+    assert(vireo_ipc_conn_sql(conn,
+                              "SELECT * FROM audit WHERE kv('env') = 'canary'",
+                              NULL, 0, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_ROWS && sres.rows.count == 1u);
+    assert(sres.rows.records[0].event_type == 910u);
+    vireo_sql_free_result(&sres);
+
+    assert(vireo_ipc_conn_sql(conn,
+                              "SELECT * FROM audit WHERE kv('port') = 9443",
+                              NULL, 0, &sres) == VIREO_OK);
+    assert(sres.kind == VIREO_SQL_RES_ROWS && sres.rows.count == 1u);
+    assert(sres.rows.records[0].event_type == 910u);
+    vireo_sql_free_result(&sres);
+
+    assert(vireo_ipc_conn_sql(conn,
+                              "INSERT INTO audit (ts_ms, kv('env'), kv('env')) VALUES (1762400006000, 'a', 'b')",
+                              NULL, 0, &sres) == VIREO_ERR_INVALID_ARG);
+    assert(vireo_ipc_conn_sql(conn,
+                              "INSERT INTO audit (ts_ms, kv('env')) VALUES (1762400006000, NULL)",
+                              NULL, 0, &sres) == VIREO_ERR_INVALID_ARG);
+
+    /* Remaining persistent conn_* helpers: insert, query_recent, stats, health. */
+    vireo_record_t irec;
+    memset(&irec, 0, sizeof(irec));
+    irec.ts_ms = 1762400007000LL;
+    irec.category = "audit";
+    irec.level = VIREO_LOG_WARN;
+    irec.event_type = 920u;
+    irec.device_id = "ka-dev";
+    irec.action = "DENY";
+    irec.message = "conn insert";
+    uint64_t iseq = 0;
+    assert(vireo_ipc_conn_insert(conn, &irec, &iseq) == VIREO_OK && iseq == 5u);
+
+    assert(vireo_ipc_conn_query_recent(conn, "audit", 2, &qres) == VIREO_OK);
+    assert(qres.count == 2u && qres.records[0].seq == 5u);
+    vireo_free_result(&qres);
+
+    vireo_stats_t cst;
+    assert(vireo_ipc_conn_stats(conn, &cst) == VIREO_OK && cst.write_count >= 5u);
+
+    vireo_health_t ch;
+    assert(vireo_ipc_conn_health(conn, &ch) == VIREO_OK && ch.status == VIREO_HEALTH_OK);
+
     /* Server stop must wake up and drain idle keep-alive worker immediately (< 500 ms). */
     uint64_t t0 = vireo_os_now_mono_ms();
     assert(vireo_ipc_server_stop(srv) == VIREO_OK);
@@ -1526,7 +1582,7 @@ static void test_sql_kv_and_ipc_keepalive(void) {
     assert(vireo_close(db) == VIREO_OK);
     unlink(sock);
     rm_tree(dir);
-    printf("[PASS] SQL kv() predicates + persistent IPC keep-alive + fast shutdown wake-up (%llu ms)\n",
+    printf("[PASS] SQL kv() read/write + full IPC conn_* keep-alive API + fast shutdown wake-up (%llu ms)\n",
            (unsigned long long)stop_ms);
 }
 

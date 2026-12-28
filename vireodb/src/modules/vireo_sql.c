@@ -23,6 +23,7 @@
 #define SQL_MAX_TOKENS      256u
 #define SQL_MAX_ALLOCS      128u
 #define SQL_MAX_INSERT_COLS 32u
+#define SQL_MAX_KV_COLS     16u
 
 typedef enum {
     TOK_EOF = 0,
@@ -797,17 +798,34 @@ static int exec_insert(vireo_db *db, sql_ctx_t *ctx, vireo_sql_result_t *out) {
 
     if (next_tok(ctx)->kind != TOK_LPAREN) return VIREO_ERR_INVALID_ARG;
     int col_ids[SQL_MAX_INSERT_COLS];
+    const char *kv_keys[SQL_MAX_KV_COLS];
     uint32_t seen_mask = 0;
     size_t col_count = 0;
+    size_t kv_col_count = 0;
     for (;;) {
         const sql_tok_t *c = next_tok(ctx);
         if (c->kind != TOK_IDENT) return VIREO_ERR_INVALID_ARG;
-        int idx = find_insert_col_idx(c->text);
-        if (idx < 0) return VIREO_ERR_UNSUPPORTED;
-        if (seen_mask & (1u << (unsigned)idx)) return VIREO_ERR_INVALID_ARG;
         if (col_count >= SQL_MAX_INSERT_COLS) return VIREO_ERR_TOO_LARGE;
-        seen_mask |= (1u << (unsigned)idx);
-        col_ids[col_count++] = idx;
+        if (str_ieq(c->text, "kv")) {
+            if (kv_col_count >= SQL_MAX_KV_COLS) return VIREO_ERR_TOO_LARGE;
+            if (next_tok(ctx)->kind != TOK_LPAREN) return VIREO_ERR_INVALID_ARG;
+            const char *k = NULL;
+            int kerr = consume_opt_string_value(ctx, &k, 0);
+            if (kerr != VIREO_OK || !k || k[0] == '\0') return VIREO_ERR_INVALID_ARG;
+            if (next_tok(ctx)->kind != TOK_RPAREN) return VIREO_ERR_INVALID_ARG;
+            for (size_t j = 0; j < kv_col_count; j++) {
+                if (strcmp(kv_keys[j], k) == 0) return VIREO_ERR_INVALID_ARG;
+            }
+            kv_keys[kv_col_count] = k;
+            col_ids[col_count++] = 100 + (int)kv_col_count;
+            kv_col_count++;
+        } else {
+            int idx = find_insert_col_idx(c->text);
+            if (idx < 0) return VIREO_ERR_UNSUPPORTED;
+            if (seen_mask & (1u << (unsigned)idx)) return VIREO_ERR_INVALID_ARG;
+            seen_mask |= (1u << (unsigned)idx);
+            col_ids[col_count++] = idx;
+        }
         if (peek(ctx)->kind == TOK_COMMA) {
             (void)next_tok(ctx);
             continue;
@@ -821,48 +839,119 @@ static int exec_insert(vireo_db *db, sql_ctx_t *ctx, vireo_sql_result_t *out) {
     vireo_record_t rec;
     memset(&rec, 0, sizeof(rec));
     rec.category = cat_tok->text;
+    vireo_kv_t kvs[SQL_MAX_KV_COLS];
+    memset(kvs, 0, sizeof(kvs));
 
     for (size_t i = 0; i < col_count; i++) {
         int err = VIREO_OK;
-        switch (col_ids[i]) {
-            case 0: /* ts_ms */
-                err = consume_i64_value(ctx, &rec.ts_ms);
-                break;
-            case 1: { /* level */
-                uint64_t v = 0;
-                err = consume_u64_value(ctx, &v);
-                if (err == VIREO_OK && v > 255u) err = VIREO_ERR_INVALID_ARG;
-                if (err == VIREO_OK) rec.level = (uint8_t)v;
-                break;
-            }
-            case 2: { /* event_type */
-                uint64_t v = 0;
-                err = consume_u64_value(ctx, &v);
-                if (err == VIREO_OK && v > UINT32_MAX) err = VIREO_ERR_INVALID_ARG;
-                if (err == VIREO_OK) rec.event_type = (uint32_t)v;
-                break;
-            }
-            case 3:  err = consume_opt_string_value(ctx, &rec.device_id, 1); break;
-            case 4:  err = consume_opt_string_value(ctx, &rec.src_ip, 1); break;
-            case 5:  err = consume_opt_string_value(ctx, &rec.dst_ip, 1); break;
-            case 6:  err = consume_opt_string_value(ctx, &rec.action, 1); break;
-            case 7:  err = consume_opt_string_value(ctx, &rec.policy, 1); break;
-            case 8:  err = consume_opt_string_value(ctx, &rec.result, 1); break;
-            case 9:  err = consume_opt_string_value(ctx, &rec.user, 1); break;
-            case 10: err = consume_opt_string_value(ctx, &rec.session_id, 1); break;
-            case 11: err = consume_opt_string_value(ctx, &rec.request_id, 1); break;
-            case 12:
-                err = consume_opt_string_value(ctx, &rec.message, 1);
-                if (err == VIREO_OK && rec.message) {
-                    rec.message_len = (uint32_t)strlen(rec.message);
+        if (col_ids[i] >= 100) {
+            size_t ki = (size_t)(col_ids[i] - 100);
+            kvs[ki].key = kv_keys[ki];
+            kvs[ki].key_len = (uint32_t)strlen(kv_keys[ki]);
+            const sql_tok_t *vt = peek(ctx);
+            if (vt->kind == TOK_STRING) {
+                const char *s = NULL;
+                err = consume_opt_string_value(ctx, &s, 0);
+                if (err == VIREO_OK) {
+                    kvs[ki].type = VIREO_VAL_STRING;
+                    kvs[ki].data = (const uint8_t *)s;
+                    kvs[ki].data_len = (uint32_t)strlen(s);
                 }
-                break;
-            case 13: /* idempotency_key */
-                err = consume_u64_value(ctx, &rec.idempotency_key);
-                break;
-            default:
-                err = VIREO_ERR_UNSUPPORTED;
-                break;
+            } else if (vt->kind == TOK_INT) {
+                if (vt->is_neg) {
+                    int64_t v = 0;
+                    err = consume_i64_value(ctx, &v);
+                    if (err == VIREO_OK) {
+                        kvs[ki].type = VIREO_VAL_INT64;
+                        kvs[ki].i64 = v;
+                    }
+                } else {
+                    uint64_t v = 0;
+                    err = consume_u64_value(ctx, &v);
+                    if (err == VIREO_OK) {
+                        if (v <= (uint64_t)INT64_MAX) {
+                            kvs[ki].type = VIREO_VAL_INT64;
+                            kvs[ki].i64 = (int64_t)v;
+                        } else {
+                            kvs[ki].type = VIREO_VAL_UINT64;
+                            kvs[ki].u64 = v;
+                        }
+                    }
+                }
+            } else if (vt->kind == TOK_PARAM) {
+                if (ctx->next_param >= ctx->param_count) {
+                    err = VIREO_ERR_INVALID_ARG;
+                } else {
+                    const vireo_sql_param_t *p = &ctx->params[ctx->next_param++];
+                    (void)next_tok(ctx);
+                    if (p->type == VIREO_SQL_PARAM_STRING && p->str != NULL) {
+                        char *dup = sql_ctx_dup(ctx, p->str);
+                        if (!dup) {
+                            err = VIREO_ERR_NO_MEMORY;
+                        } else {
+                            kvs[ki].type = VIREO_VAL_STRING;
+                            kvs[ki].data = (const uint8_t *)dup;
+                            kvs[ki].data_len = (uint32_t)strlen(dup);
+                        }
+                    } else if (p->type == VIREO_SQL_PARAM_INT64) {
+                        kvs[ki].type = VIREO_VAL_INT64;
+                        kvs[ki].i64 = p->i64;
+                    } else if (p->type == VIREO_SQL_PARAM_UINT64) {
+                        if (p->u64 <= (uint64_t)INT64_MAX) {
+                            kvs[ki].type = VIREO_VAL_INT64;
+                            kvs[ki].i64 = (int64_t)p->u64;
+                        } else {
+                            kvs[ki].type = VIREO_VAL_UINT64;
+                            kvs[ki].u64 = p->u64;
+                        }
+                    } else {
+                        err = VIREO_ERR_INVALID_ARG;
+                    }
+                }
+            } else {
+                err = VIREO_ERR_INVALID_ARG;
+            }
+        } else {
+            switch (col_ids[i]) {
+                case 0: /* ts_ms */
+                    err = consume_i64_value(ctx, &rec.ts_ms);
+                    break;
+                case 1: { /* level */
+                    uint64_t v = 0;
+                    err = consume_u64_value(ctx, &v);
+                    if (err == VIREO_OK && v > 255u) err = VIREO_ERR_INVALID_ARG;
+                    if (err == VIREO_OK) rec.level = (uint8_t)v;
+                    break;
+                }
+                case 2: { /* event_type */
+                    uint64_t v = 0;
+                    err = consume_u64_value(ctx, &v);
+                    if (err == VIREO_OK && v > UINT32_MAX) err = VIREO_ERR_INVALID_ARG;
+                    if (err == VIREO_OK) rec.event_type = (uint32_t)v;
+                    break;
+                }
+                case 3:  err = consume_opt_string_value(ctx, &rec.device_id, 1); break;
+                case 4:  err = consume_opt_string_value(ctx, &rec.src_ip, 1); break;
+                case 5:  err = consume_opt_string_value(ctx, &rec.dst_ip, 1); break;
+                case 6:  err = consume_opt_string_value(ctx, &rec.action, 1); break;
+                case 7:  err = consume_opt_string_value(ctx, &rec.policy, 1); break;
+                case 8:  err = consume_opt_string_value(ctx, &rec.result, 1); break;
+                case 9:  err = consume_opt_string_value(ctx, &rec.user, 1); break;
+                case 10: err = consume_opt_string_value(ctx, &rec.session_id, 1); break;
+                case 11: err = consume_opt_string_value(ctx, &rec.request_id, 1); break;
+                case 12:
+                    err = consume_opt_string_value(ctx, &rec.message, 1);
+                    if (err == VIREO_OK && rec.message) {
+                        rec.message_len = (uint32_t)strlen(rec.message);
+                    }
+                    break;
+                case 13: /* idempotency_key */
+                    err = consume_u64_value(ctx, &rec.idempotency_key);
+                    break;
+                default:
+                    err = VIREO_ERR_UNSUPPORTED;
+                    break;
+            }
         }
         if (err != VIREO_OK) return err;
         if (i + 1u < col_count) {
@@ -873,6 +962,11 @@ static int exec_insert(vireo_db *db, sql_ctx_t *ctx, vireo_sql_result_t *out) {
     if (peek(ctx)->kind == TOK_SEMI) (void)next_tok(ctx);
     if (peek(ctx)->kind != TOK_EOF) return VIREO_ERR_UNSUPPORTED;
     if (ctx->next_param != ctx->param_count) return VIREO_ERR_INVALID_ARG;
+
+    if (kv_col_count > 0) {
+        rec.extras = kvs;
+        rec.extra_count = (uint16_t)kv_col_count;
+    }
 
     uint64_t seq = 0;
     int err = vireo_insert_ex(db, &rec, &seq);

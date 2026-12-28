@@ -29,6 +29,7 @@ typedef struct cli_opts {
     int has_allow_uid;
     uint32_t allow_uid;
     uint32_t max_msg_bytes;
+    uint32_t max_clients;
 } cli_opts_t;
 
 static const char *part_state_name(vireo_part_state_t st) {
@@ -133,7 +134,8 @@ static void print_usage(const char *prog) {
         "  --redact               Mask sensitive fields (IP/user/session/request) on export/sql\n"
         "  --socket-mode <octal>  AF_UNIX socket mode for serve (default 0600)\n"
         "  --allow-uid <uid>      Allowed peer UID for serve (default: current euid)\n"
-        "  --max-msg-bytes <n>    Max IPC frame payload bytes for serve (default 65536)\n\n"
+        "  --max-msg-bytes <n>    Max IPC frame payload bytes for serve (default 65536)\n"
+        "  --max-clients <n>      Max concurrent IPC clients for serve (1..64, default 8)\n\n"
         "Commands:\n"
         "  version\n"
         "  info <db_dir>\n"
@@ -362,6 +364,12 @@ static int parse_args(int argc, char **argv, cli_opts_t *opts, char **pos, int *
             if (parse_u32_strict(argv[++i], &opts->max_msg_bytes) != VIREO_OK ||
                 opts->max_msg_bytes < 1024u || opts->max_msg_bytes > VIREO_IPC_MAX_MSG_LEN) {
                 fprintf(stderr, "error: --max-msg-bytes must be in 1024..%u\n", VIREO_IPC_MAX_MSG_LEN);
+                return VIREO_ERR_INVALID_ARG;
+            }
+        } else if (strcmp(argv[i], "--max-clients") == 0 && i + 1 < argc) {
+            if (parse_u32_strict(argv[++i], &opts->max_clients) != VIREO_OK ||
+                opts->max_clients < 1u || opts->max_clients > 64u) {
+                fprintf(stderr, "error: --max-clients must be in 1..64\n");
                 return VIREO_ERR_INVALID_ARG;
             }
         } else if (strncmp(argv[i], "--", 2) == 0) {
@@ -669,6 +677,7 @@ int main(int argc, char **argv) {
         vireo_ipc_config_t icfg;
         memset(&icfg, 0, sizeof(icfg));
         icfg.socket_mode = opts.socket_mode ? opts.socket_mode : 0600u;
+        icfg.max_clients = opts.max_clients ? opts.max_clients : 8u;
         icfg.max_msg_bytes = opts.max_msg_bytes ? opts.max_msg_bytes : 65536u;
         icfg.restrict_uid = 1;
         icfg.allowed_uid = opts.has_allow_uid ? opts.allow_uid : (uint32_t)geteuid();
@@ -695,8 +704,9 @@ int main(int argc, char **argv) {
         (void)sigaction(SIGINT, &sa, NULL);
         (void)sigaction(SIGTERM, &sa, NULL);
 
-        printf("listening=%s mode=%04o allowed_uid=%u max_msg_bytes=%u\n",
-               pos[2], (unsigned)icfg.socket_mode, icfg.allowed_uid, icfg.max_msg_bytes);
+        printf("listening=%s mode=%04o allowed_uid=%u max_clients=%u max_msg_bytes=%u\n",
+               pos[2], (unsigned)icfg.socket_mode, icfg.allowed_uid,
+               icfg.max_clients, icfg.max_msg_bytes);
         fflush(stdout);
 
         while (!g_serve_stop) {

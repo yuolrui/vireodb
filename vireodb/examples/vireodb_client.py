@@ -190,6 +190,29 @@ class VireoClient:
             raise RuntimeError(f"vireo ping error: {status}")
         return extra.decode("utf-8", errors="replace")
 
+    def insert(
+        self,
+        category: str = "audit",
+        message: str = "",
+        ts_ms: int = 0,
+        level: int = 2,
+        event_type: int = 0,
+        device_id: str | None = None,
+        action: str | None = None,
+    ) -> int:
+        body = (
+            struct.pack("<qBI", ts_ms, level & 0xFF, event_type & 0xFFFFFFFF)
+            + _pack_str(category)
+            + _pack_str(device_id)
+            + _pack_str(action)
+            + _pack_str(message)
+        )
+        status, extra = self._rpc(OP_INSERT, body)
+        if status != 0:
+            raise RuntimeError(f"vireo insert error: {status}")
+        (seq,) = struct.unpack_from("<Q", extra, 0)
+        return seq
+
     def sql(self, statement: str, params: list | None = None) -> dict:
         params = params or []
         parts = [_pack_str(statement), struct.pack("<I", len(params))]
@@ -281,7 +304,33 @@ if __name__ == "__main__":
     assert rejected, "DROP TABLE must be rejected"
     with VireoClient(sys.argv[1], keep_alive=True) as kclient:
         assert kclient.ping() == "0.3.0"
+        seq3 = kclient.insert(
+            category="audit",
+            ts_ms=1762100003000,
+            level=2,
+            event_type=503,
+            device_id="py-gw",
+            action="ALLOW",
+            message="fast binary insert",
+        )
+        assert seq3 == 3
+        ins_kv = kclient.sql(
+            "INSERT INTO audit (ts_ms, level, event_type, device_id, message, kv('env'), kv('port')) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [1762100004000, 3, 504, "py-gw", "kv via python", "prod", 8443],
+        )
+        assert ins_kv["inserted_seq"] == 4
+        kv_env = kclient.sql("SELECT * FROM audit WHERE kv('env') = ?", ["prod"])
+        assert len(kv_env["rows"]) == 1 and kv_env["rows"][0]["event_type"] == 504
+        kv_port = kclient.sql("SELECT * FROM audit WHERE kv('port') >= ?", [8000])
+        assert len(kv_port["rows"]) == 1 and kv_port["rows"][0]["event_type"] == 504
+        kv_rejected = False
+        try:
+            kclient.sql("SELECT * FROM audit WHERE kv('env') = ? AND kv('port') >= ?", ["prod", 8000])
+        except RuntimeError:
+            kv_rejected = True
+        assert kv_rejected, "multiple distinct kv keys must be rejected"
         krows = kclient.sql("SELECT COUNT(*) FROM audit WHERE device_id = ?", ["py-gw"])
-        assert krows["total_count"] == 2
+        assert krows["total_count"] == 4
         assert kclient.ping() == "0.3.0"
-    print(f"[PASS] Python VIPC client (short + keep-alive) verified against vireodb {ver}")
+    print(f"[PASS] Python VIPC client (short + keep-alive + kv) verified against vireodb {ver}")

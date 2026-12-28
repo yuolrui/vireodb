@@ -38,7 +38,7 @@ vireoctl partitions <db_dir>
 vireoctl recent <db_dir> [category|all] [limit]
 vireoctl [--redact] export <db_dir> [category|all] [limit]
 vireoctl [--redact] sql <db_dir> "<SELECT ... | INSERT ...>"
-vireoctl [--socket-mode 0600] [--allow-uid <uid>] [--max-msg-bytes <n>] serve <db_dir> <socket_path>
+vireoctl [--socket-mode 0600] [--allow-uid <uid>] [--max-msg-bytes <n>] [--max-clients <n>] serve <db_dir> <socket_path>
 vireoctl verify <db_dir>
 vireoctl verify-backup <backup_dir>
 vireoctl rebuild-index <db_dir> [part_id]

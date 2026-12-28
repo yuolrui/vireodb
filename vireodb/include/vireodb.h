@@ -801,6 +801,11 @@ typedef struct vireo_ipc_conn vireo_ipc_conn;
 int vireo_ipc_connect(const char *socket_path, uint32_t timeout_ms, vireo_ipc_conn **out_conn);
 int vireo_ipc_close(vireo_ipc_conn *conn);
 int vireo_ipc_conn_ping(vireo_ipc_conn *conn, char *out_ver, size_t ver_sz);
+int vireo_ipc_conn_insert(vireo_ipc_conn *conn, const vireo_record_t *rec, uint64_t *out_seq);
+int vireo_ipc_conn_query_recent(vireo_ipc_conn *conn,
+                                const char *category,
+                                uint32_t n,
+                                vireo_result_t *result);
 int vireo_ipc_conn_query(vireo_ipc_conn *conn,
                          const vireo_query_t *query,
                          vireo_result_t *result);
@@ -812,6 +817,8 @@ int vireo_ipc_conn_sql(vireo_ipc_conn *conn,
                        const vireo_sql_param_t *params,
                        size_t param_count,
                        vireo_sql_result_t *out);
+int vireo_ipc_conn_stats(vireo_ipc_conn *conn, vireo_stats_t *stats);
+int vireo_ipc_conn_health(vireo_ipc_conn *conn, vireo_health_t *health);
 
 #ifdef __cplusplus
 }

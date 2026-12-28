@@ -1400,8 +1400,11 @@ int vireo_ipc_conn_ping(vireo_ipc_conn *conn, char *out_ver, size_t ver_sz) {
     return ping_impl(conn, NULL, out_ver, ver_sz);
 }
 
-int vireo_ipc_client_insert(const char *socket_path, const vireo_record_t *rec, uint64_t *out_seq) {
-    if (!socket_path || !rec) return VIREO_ERR_INVALID_ARG;
+static int insert_impl(vireo_ipc_conn *conn,
+                       const char *socket_path,
+                       const vireo_record_t *rec,
+                       uint64_t *out_seq) {
+    if (!rec) return VIREO_ERR_INVALID_ARG;
     size_t cap = 64u +
                  (rec->category ? strlen(rec->category) : 0u) +
                  (rec->device_id ? strlen(rec->device_id) : 0u) +
@@ -1428,8 +1431,8 @@ int vireo_ipc_client_insert(const char *socket_path, const vireo_record_t *rec, 
     int status = 0;
     uint8_t *extra = NULL;
     uint32_t extra_len = 0;
-    err = client_rpc(socket_path, IPC_OP_INSERT, buf, (uint32_t)(p - buf),
-                     &status, &extra, &extra_len);
+    err = conn_or_path_rpc(conn, socket_path, IPC_OP_INSERT, buf, (uint32_t)(p - buf),
+                           &status, &extra, &extra_len);
     free(buf);
     if (err != VIREO_OK) return err;
     if (status == VIREO_OK && out_seq && extra && extra_len >= 8u) {
@@ -1439,11 +1442,22 @@ int vireo_ipc_client_insert(const char *socket_path, const vireo_record_t *rec, 
     return status;
 }
 
-int vireo_ipc_client_query_recent(const char *socket_path,
-                                  const char *category,
-                                  uint32_t n,
-                                  vireo_result_t *result) {
-    if (!socket_path || !result) return VIREO_ERR_INVALID_ARG;
+int vireo_ipc_client_insert(const char *socket_path, const vireo_record_t *rec, uint64_t *out_seq) {
+    if (!socket_path) return VIREO_ERR_INVALID_ARG;
+    return insert_impl(NULL, socket_path, rec, out_seq);
+}
+
+int vireo_ipc_conn_insert(vireo_ipc_conn *conn, const vireo_record_t *rec, uint64_t *out_seq) {
+    if (!conn) return VIREO_ERR_INVALID_ARG;
+    return insert_impl(conn, NULL, rec, out_seq);
+}
+
+static int query_recent_impl(vireo_ipc_conn *conn,
+                             const char *socket_path,
+                             const char *category,
+                             uint32_t n,
+                             vireo_result_t *result) {
+    if (!result) return VIREO_ERR_INVALID_ARG;
     memset(result, 0, sizeof(*result));
     size_t cat_len = category ? strlen(category) : 0u;
     if (cat_len > VIREO_IPC_MAX_MSG_LEN - 8u) return VIREO_ERR_TOO_LARGE;
@@ -1461,8 +1475,8 @@ int vireo_ipc_client_query_recent(const char *socket_path,
     int status = 0;
     uint8_t *extra = NULL;
     uint32_t extra_len = 0;
-    err = client_rpc(socket_path, IPC_OP_QUERY_RECENT, req, (uint32_t)(p - req),
-                     &status, &extra, &extra_len);
+    err = conn_or_path_rpc(conn, socket_path, IPC_OP_QUERY_RECENT, req, (uint32_t)(p - req),
+                           &status, &extra, &extra_len);
     free(req);
     if (err != VIREO_OK) return err;
     if (status != VIREO_OK) {
@@ -1472,6 +1486,22 @@ int vireo_ipc_client_query_recent(const char *socket_path,
     err = unpack_result_rows(extra, extra_len, 0, result);
     free(extra);
     return err;
+}
+
+int vireo_ipc_client_query_recent(const char *socket_path,
+                                  const char *category,
+                                  uint32_t n,
+                                  vireo_result_t *result) {
+    if (!socket_path) return VIREO_ERR_INVALID_ARG;
+    return query_recent_impl(NULL, socket_path, category, n, result);
+}
+
+int vireo_ipc_conn_query_recent(vireo_ipc_conn *conn,
+                                const char *category,
+                                uint32_t n,
+                                vireo_result_t *result) {
+    if (!conn) return VIREO_ERR_INVALID_ARG;
+    return query_recent_impl(conn, NULL, category, n, result);
 }
 
 static int query_impl(vireo_ipc_conn *conn,
@@ -1687,12 +1717,12 @@ int vireo_ipc_conn_sql(vireo_ipc_conn *conn,
     return sql_impl(conn, NULL, sql, params, param_count, out);
 }
 
-int vireo_ipc_client_stats(const char *socket_path, vireo_stats_t *stats) {
-    if (!socket_path || !stats) return VIREO_ERR_INVALID_ARG;
+static int stats_impl(vireo_ipc_conn *conn, const char *socket_path, vireo_stats_t *stats) {
+    if (!stats) return VIREO_ERR_INVALID_ARG;
     int status = 0;
     uint8_t *extra = NULL;
     uint32_t extra_len = 0;
-    int err = client_rpc(socket_path, IPC_OP_STATS, NULL, 0, &status, &extra, &extra_len);
+    int err = conn_or_path_rpc(conn, socket_path, IPC_OP_STATS, NULL, 0, &status, &extra, &extra_len);
     if (err != VIREO_OK) return err;
     if (status == VIREO_OK) {
         if (!extra || extra_len != sizeof(*stats)) {
@@ -1705,12 +1735,22 @@ int vireo_ipc_client_stats(const char *socket_path, vireo_stats_t *stats) {
     return status;
 }
 
-int vireo_ipc_client_health(const char *socket_path, vireo_health_t *health) {
-    if (!socket_path || !health) return VIREO_ERR_INVALID_ARG;
+int vireo_ipc_client_stats(const char *socket_path, vireo_stats_t *stats) {
+    if (!socket_path) return VIREO_ERR_INVALID_ARG;
+    return stats_impl(NULL, socket_path, stats);
+}
+
+int vireo_ipc_conn_stats(vireo_ipc_conn *conn, vireo_stats_t *stats) {
+    if (!conn) return VIREO_ERR_INVALID_ARG;
+    return stats_impl(conn, NULL, stats);
+}
+
+static int health_impl(vireo_ipc_conn *conn, const char *socket_path, vireo_health_t *health) {
+    if (!health) return VIREO_ERR_INVALID_ARG;
     int status = 0;
     uint8_t *extra = NULL;
     uint32_t extra_len = 0;
-    int err = client_rpc(socket_path, IPC_OP_HEALTH, NULL, 0, &status, &extra, &extra_len);
+    int err = conn_or_path_rpc(conn, socket_path, IPC_OP_HEALTH, NULL, 0, &status, &extra, &extra_len);
     if (err != VIREO_OK) return err;
     if (status == VIREO_OK) {
         if (!extra || extra_len != sizeof(*health)) {
@@ -1721,4 +1761,14 @@ int vireo_ipc_client_health(const char *socket_path, vireo_health_t *health) {
     }
     free(extra);
     return status;
+}
+
+int vireo_ipc_client_health(const char *socket_path, vireo_health_t *health) {
+    if (!socket_path) return VIREO_ERR_INVALID_ARG;
+    return health_impl(NULL, socket_path, health);
+}
+
+int vireo_ipc_conn_health(vireo_ipc_conn *conn, vireo_health_t *health) {
+    if (!conn) return VIREO_ERR_INVALID_ARG;
+    return health_impl(conn, NULL, health);
 }

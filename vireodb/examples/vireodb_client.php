@@ -22,6 +22,7 @@ class VireoClient
     private const VERSION = 1;
 
     private const OP_PING = 1;
+    private const OP_INSERT = 2;
     private const OP_QUERY_RECENT = 3;
     private const OP_SQL = 8;
 
@@ -87,6 +88,27 @@ class VireoClient
             throw new RuntimeException("VireoDB ping error: {$status}");
         }
         return $extra;
+    }
+
+    public function insert(
+        string $category = 'audit',
+        string $message = '',
+        int $tsMs = 0,
+        int $level = 2,
+        int $eventType = 0,
+        ?string $deviceId = null,
+        ?string $action = null
+    ): int {
+        $body = pack('qCV', $tsMs, $level & 0xFF, $eventType & 0xFFFFFFFF)
+            . self::packStr($category)
+            . self::packStr($deviceId)
+            . self::packStr($action)
+            . self::packStr($message);
+        [$status, $extra] = $this->rpc(self::OP_INSERT, $body);
+        if ($status !== 0) {
+            throw new RuntimeException("VireoDB insert error: {$status}");
+        }
+        return unpack('Pseq', $extra, 0)['seq'];
     }
 
     public function sql(string $statement, array $params = []): array
