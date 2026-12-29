@@ -56,6 +56,7 @@ vireoctl serve /path/to/vireo_db /tmp/vireodb.sock
   - 头部（68B）：`uint32 count`, `uint64 scanned_records`, `uint64 pruned_partitions`, `uint64 skipped_corrupt`, `uint32 has_more`, `uint64 next_part_id`, `uint64 next_offset`, `uint64 next_seq`, `uint64 snapshot_seq`, `uint32 flags`（旧版保留字段；置位 `1` 表示 `ER_FLAG_HAS_KV`）
   - 每行：`uint64 seq`, `int64 ts_ms`, `uint8 level`, `uint32 event_type`, `uint64 idempotency_key` + 11 个字符串（`category`, `device_id`, `src_ip`, `dst_ip`, `action`, `policy`, `result`, `user`, `session_id`, `request_id`, `message`）
   - 若 `flags & ER_FLAG_HAS_KV`（来自 `SQL_EX` 或带 `QF_INCLUDE_KV` 的 `QUERY`），每行 `message` 后追加 `uint16 kv_count` 及 `kv_count` 个条目：`str key` + `uint8 type`（`1`=`int64` 8B、`2`=`uint64` 8B、`3`=`double` 8B IEEE-754、`4`=`string` `str`、`5`=`bytes` `uint32 len + raw`）
+  - **帧截断续传**：若结果集因 `max_msg_bytes` 提前截断，服务端返回 `has_more=1`、`next_part_id=0`、`next_offset=0`、`next_seq=<最后一条已打包记录的 seq>`，客户端按游标续传不漏行；若单行本身超过帧上限，直接返回 `VIREO_ERR_TOO_LARGE`。
 - `kind == 2` (`VIREO_SQL_RES_AGG`)：`AggResult`
   - 头部（28B）：`uint32 count`, `uint64 total_count`, `uint64 scanned_records`, `uint64 skipped_corrupt`
   - 每桶：`int64 bucket_ts_ms`, `uint32 event_type`, `uint8 level`, `uint64 count`, `uint64 bytes`, `str key`

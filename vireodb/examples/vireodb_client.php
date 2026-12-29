@@ -24,10 +24,33 @@ class VireoClient
     private const OP_PING = 1;
     private const OP_INSERT = 2;
     private const OP_QUERY_RECENT = 3;
+    private const OP_QUERY = 6;
+    private const OP_AGGREGATE = 7;
     private const OP_SQL = 8;
     private const OP_SQL_EX = 9;
 
     private const ER_FLAG_HAS_KV = 1;
+
+    private const QF_HAS_START_TS = 1;
+    private const QF_HAS_END_TS = 2;
+    private const QF_HAS_EVENT_TYPE = 4;
+    private const QF_HAS_MIN_LEVEL = 8;
+    private const QF_HAS_MAX_LEVEL = 16;
+    private const QF_KV_HAS_EQ_STR = 32;
+    private const QF_KV_HAS_MIN_I64 = 64;
+    private const QF_KV_HAS_MAX_I64 = 128;
+    private const QF_INCLUDE_ARCHIVED = 256;
+    private const QF_USE_CURSOR = 512;
+    private const QF_INCLUDE_KV = 1024;
+
+    public const SORT_ASC = 0;
+    public const SORT_DESC = 1;
+
+    public const GROUP_NONE = 0;
+    public const GROUP_TIME = 1;
+    public const GROUP_EVENT_TYPE = 2;
+    public const GROUP_LEVEL = 3;
+    public const GROUP_DEVICE_ID = 4;
 
     private const VAL_INT64 = 1;
     private const VAL_UINT64 = 2;
@@ -47,6 +70,12 @@ class VireoClient
     private const ROW_EXT_STRS = [
         'category', 'device_id', 'src_ip', 'dst_ip', 'action',
         'policy', 'result', 'user', 'session_id', 'request_id', 'message',
+    ];
+
+    private const QUERY_STRS = [
+        'category', 'device_id', 'src_ip', 'dst_ip', 'action',
+        'policy', 'result', 'user', 'session_id', 'request_id',
+        'keyword', 'kv_key', 'kv_eq_str',
     ];
 
     private string $socketPath;
@@ -191,6 +220,67 @@ class VireoClient
             ];
         }
         return $rows;
+    }
+
+    public function query(array $filter = [], bool $includeKv = true): array
+    {
+        $body = self::packQuery($filter, $includeKv);
+        [$status, $extra] = $this->rpc(self::OP_QUERY, $body);
+        if ($status !== 0) {
+            throw new RuntimeException("VireoDB query error: {$status}");
+        }
+        return self::unpackExtRows($extra, 0);
+    }
+
+    public function aggregate(array $filter = [], int $groupBy = self::GROUP_NONE, int $bucketMs = 0): array
+    {
+        $body = pack('VP', $groupBy, $bucketMs) . self::packQuery($filter, false);
+        [$status, $extra] = $this->rpc(self::OP_AGGREGATE, $body);
+        if ($status !== 0) {
+            throw new RuntimeException("VireoDB aggregate error: {$status}");
+        }
+        return self::unpackAgg($extra, 0);
+    }
+
+    private static function packQuery(array $f, bool $includeKv): string
+    {
+        $flags = 0;
+        if (isset($f['start_ts_ms'])) $flags |= self::QF_HAS_START_TS;
+        if (isset($f['end_ts_ms'])) $flags |= self::QF_HAS_END_TS;
+        if (isset($f['event_type'])) $flags |= self::QF_HAS_EVENT_TYPE;
+        if (isset($f['min_level'])) $flags |= self::QF_HAS_MIN_LEVEL;
+        if (isset($f['max_level'])) $flags |= self::QF_HAS_MAX_LEVEL;
+        if (isset($f['kv_eq_str'])) $flags |= self::QF_KV_HAS_EQ_STR;
+        if (isset($f['kv_min_i64'])) $flags |= self::QF_KV_HAS_MIN_I64;
+        if (isset($f['kv_max_i64'])) $flags |= self::QF_KV_HAS_MAX_I64;
+        if (!empty($f['include_archived'])) $flags |= self::QF_INCLUDE_ARCHIVED;
+        if (!empty($f['use_cursor'])) $flags |= self::QF_USE_CURSOR;
+        if ($includeKv) $flags |= self::QF_INCLUDE_KV;
+
+        $body = pack(
+            'VqqVVCCCCqqQVPPPV',
+            $flags,
+            (int)($f['start_ts_ms'] ?? 0),
+            (int)($f['end_ts_ms'] ?? 0),
+            (int)($f['event_type'] ?? 0),
+            (int)($f['level_mask'] ?? 0),
+            (int)($f['min_level'] ?? 0) & 0xFF,
+            (int)($f['max_level'] ?? 0) & 0xFF,
+            (int)($f['order'] ?? self::SORT_ASC) & 0xFF,
+            0,
+            (int)($f['kv_min_i64'] ?? 0),
+            (int)($f['kv_max_i64'] ?? 0),
+            (int)($f['offset'] ?? 0),
+            (int)($f['limit'] ?? 0),
+            (int)($f['cursor_part_id'] ?? 0),
+            (int)($f['cursor_offset'] ?? 0),
+            (int)($f['cursor_seq'] ?? 0),
+            0
+        );
+        foreach (self::QUERY_STRS as $name) {
+            $body .= self::packStr($f[$name] ?? null);
+        }
+        return $body;
     }
 
     private function rpc(int $opcode, string $body): array

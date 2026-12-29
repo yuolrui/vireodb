@@ -19,6 +19,27 @@ OP_SQL_EX = 9
 
 ER_FLAG_HAS_KV = 1
 
+QF_HAS_START_TS = 1 << 0
+QF_HAS_END_TS = 1 << 1
+QF_HAS_EVENT_TYPE = 1 << 2
+QF_HAS_MIN_LEVEL = 1 << 3
+QF_HAS_MAX_LEVEL = 1 << 4
+QF_KV_HAS_EQ_STR = 1 << 5
+QF_KV_HAS_MIN_I64 = 1 << 6
+QF_KV_HAS_MAX_I64 = 1 << 7
+QF_INCLUDE_ARCHIVED = 1 << 8
+QF_USE_CURSOR = 1 << 9
+QF_INCLUDE_KV = 1 << 10
+
+SORT_ASC = 0
+SORT_DESC = 1
+
+GROUP_NONE = 0
+GROUP_TIME = 1
+GROUP_EVENT_TYPE = 2
+GROUP_LEVEL = 3
+GROUP_DEVICE_ID = 4
+
 VAL_INT64 = 1
 VAL_UINT64 = 2
 VAL_DOUBLE = 3
@@ -33,6 +54,12 @@ PARAM_STRING = 3
 SQL_RES_ROWS = 1
 SQL_RES_AGG = 2
 SQL_RES_INSERT = 3
+
+QUERY_STRS = (
+    "category", "device_id", "src_ip", "dst_ip", "action",
+    "policy", "result", "user", "session_id", "request_id",
+    "keyword", "kv_key", "kv_eq_str",
+)
 
 ROW_EXT_STRS = (
     "category", "device_id", "src_ip", "dst_ip", "action",
@@ -162,6 +189,62 @@ def _unpack_agg(buf: bytes, off: int) -> dict:
         "skipped_corrupt": skipped,
         "buckets": buckets,
     }
+
+
+def _pack_query(flt: dict | None = None, include_kv: bool = True) -> bytes:
+    f = flt or {}
+    flags = 0
+    start_ts = f.get("start_ts_ms")
+    end_ts = f.get("end_ts_ms")
+    event_type = f.get("event_type")
+    min_level = f.get("min_level")
+    max_level = f.get("max_level")
+    kv_eq_str = f.get("kv_eq_str")
+    kv_min_i64 = f.get("kv_min_i64")
+    kv_max_i64 = f.get("kv_max_i64")
+    if start_ts is not None:
+        flags |= QF_HAS_START_TS
+    if end_ts is not None:
+        flags |= QF_HAS_END_TS
+    if event_type is not None:
+        flags |= QF_HAS_EVENT_TYPE
+    if min_level is not None:
+        flags |= QF_HAS_MIN_LEVEL
+    if max_level is not None:
+        flags |= QF_HAS_MAX_LEVEL
+    if kv_eq_str is not None:
+        flags |= QF_KV_HAS_EQ_STR
+    if kv_min_i64 is not None:
+        flags |= QF_KV_HAS_MIN_I64
+    if kv_max_i64 is not None:
+        flags |= QF_KV_HAS_MAX_I64
+    if f.get("include_archived"):
+        flags |= QF_INCLUDE_ARCHIVED
+    if f.get("use_cursor"):
+        flags |= QF_USE_CURSOR
+    if include_kv:
+        flags |= QF_INCLUDE_KV
+    hdr = struct.pack(
+        "<IqqIIBBBBqqQIQQQI",
+        flags,
+        int(start_ts or 0),
+        int(end_ts or 0),
+        int(event_type or 0),
+        int(f.get("level_mask") or 0),
+        int(min_level or 0) & 0xFF,
+        int(max_level or 0) & 0xFF,
+        int(f.get("order") or SORT_ASC) & 0xFF,
+        0,
+        int(kv_min_i64 or 0),
+        int(kv_max_i64 or 0),
+        int(f.get("offset") or 0),
+        int(f.get("limit") or 0),
+        int(f.get("cursor_part_id") or 0),
+        int(f.get("cursor_offset") or 0),
+        int(f.get("cursor_seq") or 0),
+        0,
+    )
+    return hdr + b"".join(_pack_str(f.get(name)) for name in QUERY_STRS)
 
 
 class VireoClient:
@@ -316,6 +399,25 @@ class VireoClient:
             })
         return rows
 
+    def query(self, flt: dict | None = None, include_kv: bool = True) -> dict:
+        body = _pack_query(flt, include_kv=include_kv)
+        status, extra = self._rpc(OP_QUERY, body)
+        if status != 0:
+            raise RuntimeError(f"vireo query error: {status}")
+        return _unpack_ext_rows(extra, 0)
+
+    def aggregate(
+        self,
+        flt: dict | None = None,
+        group_by: int = GROUP_NONE,
+        bucket_ms: int = 0,
+    ) -> dict:
+        body = struct.pack("<IQ", group_by, bucket_ms) + _pack_query(flt, include_kv=False)
+        status, extra = self._rpc(OP_AGGREGATE, body)
+        if status != 0:
+            raise RuntimeError(f"vireo aggregate error: {status}")
+        return _unpack_agg(extra, 0)
+
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
@@ -381,5 +483,19 @@ if __name__ == "__main__":
         assert kv_rejected, "multiple distinct kv keys must be rejected"
         krows = kclient.sql("SELECT COUNT(*) FROM audit WHERE device_id = ?", ["py-gw"])
         assert krows["total_count"] == 4
+        qpage1 = kclient.query({"category": "audit", "limit": 2, "order": SORT_ASC})
+        assert len(qpage1["rows"]) == 2 and qpage1["has_more"]
+        qpage2 = kclient.query({
+            "category": "audit",
+            "limit": 2,
+            "order": SORT_ASC,
+            "use_cursor": True,
+            "cursor_part_id": qpage1["next_part_id"],
+            "cursor_offset": qpage1["next_offset"],
+            "cursor_seq": qpage1["next_seq"],
+        })
+        assert len(qpage2["rows"]) == 2 and qpage2["rows"][1]["kv"] == {"env": "prod", "port": 8443}
+        qagg = kclient.aggregate({"category": "audit"}, group_by=GROUP_LEVEL)
+        assert qagg["total_count"] == 4 and len(qagg["buckets"]) >= 2
         assert kclient.ping() == "0.3.0"
-    print(f"[PASS] Python VIPC client (short + keep-alive + kv readback) verified against vireodb {ver}")
+    print(f"[PASS] Python VIPC client (short + keep-alive + query/agg + kv) verified against vireodb {ver}")

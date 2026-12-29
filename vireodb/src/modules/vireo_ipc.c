@@ -460,15 +460,22 @@ static int pack_result_rows_into(uint8_t *buf, size_t cap,
     }
 
     if (extended) {
+        if (packed == 0 && res->count > 0) {
+            return VIREO_ERR_TOO_LARGE;
+        }
+        int truncated = (packed < res->count);
+        uint64_t next_part_id = truncated ? 0u : res->next_part_id;
+        uint64_t next_offset  = truncated ? 0u : res->next_offset;
+        uint64_t next_seq     = truncated ? res->records[packed - 1u].seq : res->next_seq;
         uint8_t *h = buf;
         vireo_put_u32(h, packed); h += 4;
         vireo_put_u64(h, res->scanned_records); h += 8;
         vireo_put_u64(h, res->pruned_partitions); h += 8;
         vireo_put_u64(h, res->skipped_corrupt); h += 8;
-        vireo_put_u32(h, (res->has_more || packed < res->count) ? 1u : 0u); h += 4;
-        vireo_put_u64(h, res->next_part_id); h += 8;
-        vireo_put_u64(h, res->next_offset); h += 8;
-        vireo_put_u64(h, res->next_seq); h += 8;
+        vireo_put_u32(h, (res->has_more || truncated) ? 1u : 0u); h += 4;
+        vireo_put_u64(h, next_part_id); h += 8;
+        vireo_put_u64(h, next_offset); h += 8;
+        vireo_put_u64(h, next_seq); h += 8;
         vireo_put_u64(h, res->snapshot_seq); h += 8;
         vireo_put_u32(h, emit_kv ? ER_FLAG_HAS_KV : 0u);
     } else {

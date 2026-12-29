@@ -1630,6 +1630,115 @@ static void test_sql_kv_and_ipc_keepalive(void) {
            (unsigned long long)stop_ms);
 }
 
+static void test_ipc_truncation_cursor_safety(void) {
+    char dir[256], sock[256];
+    snprintf(dir, sizeof(dir), "/tmp/vireo_ipc_trunc_%ld", (long)getpid());
+    snprintf(sock, sizeof(sock), "/tmp/vireo_ipc_trunc_%ld.sock", (long)getpid());
+    rm_tree(dir);
+    unlink(sock);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE;
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+
+    /* Each message is 80 bytes so only 1-2 rows fit per 360-byte IPC frame. */
+    char msg[81];
+    memset(msg, 'M', 80);
+    msg[80] = '\0';
+    for (int i = 0; i < 5; i++) {
+        vireo_record_t r;
+        memset(&r, 0, sizeof(r));
+        r.ts_ms = 1762600000000LL + i * 1000LL;
+        r.category = "audit";
+        r.event_type = (uint32_t)(100 + i);
+        r.device_id = "cur";
+        r.message = msg;
+        uint64_t seq = 0;
+        assert(vireo_insert_ex(db, &r, &seq) == VIREO_OK && seq == (uint64_t)(i + 1));
+    }
+    assert(vireo_flush(db, 1) == VIREO_OK);
+
+    vireo_ipc_config_t icfg;
+    memset(&icfg, 0, sizeof(icfg));
+    icfg.socket_mode = 0600u;
+    icfg.max_clients = 4u;
+    icfg.max_msg_bytes = 360u;
+    icfg.restrict_uid = 1;
+    icfg.allowed_uid = (uint32_t)geteuid();
+
+    vireo_ipc_server *srv = NULL;
+    assert(vireo_ipc_server_start(db, sock, &icfg, &srv) == VIREO_OK);
+
+    vireo_ipc_conn *conn = NULL;
+    assert(vireo_ipc_connect(sock, 2000u, &conn) == VIREO_OK);
+
+    vireo_query_t q;
+    memset(&q, 0, sizeof(q));
+    q.category = "audit";
+    q.order = VIREO_SORT_ASC;
+    q.limit = 10u; /* larger than frame capacity, forcing server-side frame truncation */
+
+    uint64_t seen_seqs[16];
+    size_t seen = 0;
+    int pages = 0;
+    for (;;) {
+        vireo_result_t res;
+        assert(vireo_ipc_conn_query(conn, &q, &res) == VIREO_OK);
+        assert(res.count > 0);
+        pages++;
+        for (size_t i = 0; i < res.count; i++) {
+            assert(seen < 16u);
+            seen_seqs[seen++] = res.records[i].seq;
+        }
+        int more = res.has_more;
+        uint64_t np = res.next_part_id;
+        uint64_t no = res.next_offset;
+        uint64_t ns = res.next_seq;
+        vireo_free_result(&res);
+        if (!more) break;
+        /* Truncated frame must zero part_id/offset so cursor resumes strictly by next_seq. */
+        assert(np == 0u && no == 0u && ns == seen_seqs[seen - 1u]);
+        q.use_cursor = 1;
+        q.cursor_part_id = np;
+        q.cursor_offset = no;
+        q.cursor_seq = ns;
+    }
+    assert(pages >= 3 && seen == 5u);
+    for (size_t i = 0; i < 5u; i++) {
+        assert(seen_seqs[i] == (uint64_t)(i + 1));
+    }
+
+    /* Single oversized row must return VIREO_ERR_TOO_LARGE instead of empty has_more=1 loop. */
+    char huge[320];
+    memset(huge, 'H', sizeof(huge) - 1);
+    huge[sizeof(huge) - 1] = '\0';
+    vireo_record_t hr;
+    memset(&hr, 0, sizeof(hr));
+    hr.ts_ms = 1762600010000LL;
+    hr.category = "audit";
+    hr.device_id = "huge";
+    hr.message = huge;
+    uint64_t hseq = 0;
+    assert(vireo_insert_ex(db, &hr, &hseq) == VIREO_OK && hseq == 6u);
+    assert(vireo_flush(db, 1) == VIREO_OK);
+
+    memset(&q, 0, sizeof(q));
+    q.category = "audit";
+    q.device_id = "huge";
+    q.limit = 5u;
+    vireo_result_t hres;
+    assert(vireo_ipc_conn_query(conn, &q, &hres) == VIREO_ERR_TOO_LARGE);
+
+    assert(vireo_ipc_close(conn) == VIREO_OK);
+    assert(vireo_ipc_server_stop(srv) == VIREO_OK);
+    assert(vireo_close(db) == VIREO_OK);
+    unlink(sock);
+    rm_tree(dir);
+    printf("[PASS] IPC frame-truncation cursor safety (pages=%d, zero gaps/dups, oversized -> TOO_LARGE)\n", pages);
+}
+
 int main(void) {
     test_version_and_errors();
     test_vireo_guard_aead();
@@ -1643,6 +1752,7 @@ int main(void) {
     test_sql_subset_and_ipc_extended();
     test_ipc_concurrency_and_slow_client();
     test_sql_kv_and_ipc_keepalive();
+    test_ipc_truncation_cursor_safety();
     test_hardening_guards();
     printf("ALL STAGE 5 TESTS PASSED\n");
     return 0;
