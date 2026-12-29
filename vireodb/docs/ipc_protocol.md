@@ -6,13 +6,13 @@ VireoIPC 仅监听本机 **Unix Domain Socket (`AF_UNIX`, `SOCK_STREAM`)**，不
 
 ```bash
 vireoctl serve /path/to/vireo_db /tmp/vireodb.sock
-# 可选：--socket-mode 0600 --allow-uid $(id -u) --max-msg-bytes 65536 --max-clients 8
+# 可选：--socket-mode 0600 --allow-uid $(id -u) [--allow-uid <uid2>...] --max-msg-bytes 65536 --max-clients 8
 # 加密库附加：--key-file /path/to/key --key-id 1
 ```
 
 ## 1. 帧格式（小端序 Little-Endian）
 
-服务端同时兼容**短连接**与**长连接复用（Keep-Alive）**：同一个 `AF_UNIX` 连接可连续发送多个请求帧，服务端仅在建连时执行一次 `SO_PEERCRED` 校验；客户端主动关闭（EOF）时服务端静默释放会话。服务端默认 2 秒收发超时，支持 `--max-clients <1..64>`（默认 `8`）限制并发会话数，并在收到停止信号时通过 `shutdown(fd, SHUT_RD)` 立即唤醒空闲长连接工作线程退出。C 客户端可使用 `vireo_ipc_connect` / `vireo_ipc_conn_{ping,insert,query_recent,stats,health,query,aggregate,sql}` / `vireo_ipc_close`（覆盖全部 8 个 opcode）；Python/PHP 示例客户端均支持可选 `keep_alive` 模式与 `insert()` 写入接口。
+服务端同时兼容**短连接**与**长连接复用（Keep-Alive）**：同一个 `AF_UNIX` 连接可连续发送多个请求帧，服务端仅在建连时执行一次 `SO_PEERCRED` 校验；客户端主动关闭（EOF）时服务端静默释放会话。服务端默认 2 秒收发超时，支持 `--max-clients <1..64>`（默认 `8`）限制并发会话数，并在收到停止信号时通过 `shutdown(fd, SHUT_RD)` 立即唤醒空闲长连接工作线程退出。C 客户端可使用 `vireo_ipc_connect` / `vireo_ipc_conn_{ping,insert,query_recent,stats,health,query,aggregate,sql,state_put,state_get,state_delete,state_list}` / `vireo_ipc_close`；Python/PHP 示例客户端均支持可选 `keep_alive` 模式、`insert()` 写入接口及追加式状态编辑接口 `state_*`。
 
 | 偏移 | 类型 | 说明 |
 | --- | --- | --- |
@@ -40,6 +40,10 @@ vireoctl serve /path/to/vireo_db /tmp/vireodb.sock
 | `7` | `AGGREGATE` | `uint32 group_by`, `uint64 bucket_ms`, `QueryFilter` | `AggResult`（28B 头 + `count` 个分桶） |
 | `8` | `SQL` | `str sql`, `uint32 param_count`（`<=128`）, `param[]` | `uint32 kind`（`1`=Rows, `2`=Agg, `3`=Insert）+ 对应载荷（不含 `kv`） |
 | `9` | `SQL_EX` | 同 `SQL` | 同 `SQL`，但 `ExtendedRows` 头部置位 `ER_FLAG_HAS_KV (1)` 并附带每行 `kv` 扩展字段 |
+| `10` | `STATE_PUT` | `str key`, `str value` | `uint64 seq`（追加式新版本，保留 `_vireo_state` 分类历史） |
+| `11` | `STATE_GET` | `str key` | `uint64 seq`, `int64 ts_ms`, `str key`, `str value`（不存在或已删除返回 `-3` `VIREO_ERR_NOT_FOUND`） |
+| `12` | `STATE_DEL` | `str key` | `uint64 seq`（追加 tombstone 删除标记） |
+| `13` | `STATE_LIST` | `uint32 limit`, `str prefix` | `uint32 count` + `count` 项 `(uint64 seq, int64 ts_ms, str key, str value)`（仅返回未删除的最新版本） |
 
 ### `SQL` 参数编码（`param[i]`）
 
@@ -64,6 +68,6 @@ vireoctl serve /path/to/vireo_db /tmp/vireodb.sock
 
 ## 3. 安全边界
 
-- **默认对端 UID 校验**：`vireoctl serve` 默认仅允许同 `euid` 进程连接（Linux `SO_PEERCRED`）。
+- **默认对端 UID 校验**：`vireoctl serve` 默认仅允许同 `euid` 进程连接（Linux `SO_PEERCRED`）；可通过重复传入 `--allow-uid <uid>`（最多 `8` 个）为不同运行用户（如 C 服务与 PHP-FPM）配置白名单。
 - **权限隔离**：默认 socket 文件权限 `0600`。
-- **SQL 子集限制**：仅允许单分类 `SELECT`/`COUNT(*)`/`GROUP BY`/`ORDER BY`/`LIMIT`/`OFFSET` 与 `INSERT INTO`（`SELECT ... WHERE` 支持 `kv('key')` 字符串等值与整数范围过滤，单查询限一个 `kv` 键；`INSERT INTO` 支持最多 16 个不重复的非 `NULL` `kv('key')` 扩展列，支持字面量或 `?` 绑定参数），拒绝多语句、注释、`JOIN`/`UNION`/子查询、`OR`、`DROP`/`DELETE`/`UPDATE`。
+- **SQL 子集限制**：仅允许单分类 `SELECT`/`COUNT(*)`/`GROUP BY`/`ORDER BY`/`LIMIT`/`OFFSET` 与 `INSERT INTO`（`SELECT ... WHERE` 支持 `kv('key')` 字符串等值与整数范围过滤，单查询限一个 `kv` 键；`INSERT INTO` 支持最多 16 个不重复的非 `NULL` `kv('key')` 扩展列，支持字面量或 `?` 绑定参数），拒绝多语句、注释、`JOIN`/`UNION`/子查询、`OR`、`DROP`/`DELETE`/`UPDATE`。轻量级可编辑状态通过独立的追加式 `STATE_*` 接口提供（基于 `_vireo_state` 保留分类与 tombstone），不破坏审计日志的防篡改哈希链。

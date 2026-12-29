@@ -42,7 +42,11 @@ enum {
     IPC_OP_QUERY        = 6,
     IPC_OP_AGGREGATE    = 7,
     IPC_OP_SQL          = 8,
-    IPC_OP_SQL_EX       = 9
+    IPC_OP_SQL_EX       = 9,
+    IPC_OP_STATE_PUT    = 10,
+    IPC_OP_STATE_GET    = 11,
+    IPC_OP_STATE_DEL    = 12,
+    IPC_OP_STATE_LIST   = 13
 };
 
 #define IPC_MAX_SQL_PARAMS 128u
@@ -1123,6 +1127,161 @@ static int handle_client_frame(vireo_ipc_server *srv, int cfd) {
             free(buf);
             break;
         }
+        case IPC_OP_STATE_PUT: {
+            if (!body || body_len < 8u) {
+                rep_err = send_status_reply(cfd, op, VIREO_ERR_INVALID_ARG, NULL, 0);
+                break;
+            }
+            const uint8_t *p = body;
+            const uint8_t *end = body + body_len;
+            char *key = NULL, *val = NULL;
+            if (get_str(&p, end, &key) != VIREO_OK || get_str(&p, end, &val) != VIREO_OK) {
+                free(key); free(val);
+                rep_err = send_status_reply(cfd, op, VIREO_ERR_CORRUPT, NULL, 0);
+                break;
+            }
+            uint64_t seq = 0;
+            int serr = vireo_state_put(srv->db, key ? key : "", val ? val : "", &seq);
+            free(key); free(val);
+            if (serr == VIREO_OK) {
+                uint8_t outb[8];
+                vireo_put_u64(outb, seq);
+                rep_err = send_status_reply(cfd, op, VIREO_OK, outb, 8u);
+            } else {
+                rep_err = send_status_reply(cfd, op, serr, NULL, 0);
+            }
+            break;
+        }
+        case IPC_OP_STATE_GET: {
+            if (!body || body_len < 4u) {
+                rep_err = send_status_reply(cfd, op, VIREO_ERR_INVALID_ARG, NULL, 0);
+                break;
+            }
+            const uint8_t *p = body;
+            const uint8_t *end = body + body_len;
+            char *key = NULL;
+            if (get_str(&p, end, &key) != VIREO_OK) {
+                free(key);
+                rep_err = send_status_reply(cfd, op, VIREO_ERR_CORRUPT, NULL, 0);
+                break;
+            }
+            vireo_state_entry_t ent;
+            memset(&ent, 0, sizeof(ent));
+            int serr = vireo_state_get(srv->db, key ? key : "", &ent);
+            free(key);
+            if (serr != VIREO_OK) {
+                rep_err = send_status_reply(cfd, op, serr, NULL, 0);
+                break;
+            }
+            size_t klen = ent.key ? strlen(ent.key) : 0u;
+            size_t vlen = ent.value ? strlen(ent.value) : 0u;
+            size_t need = 16u + 4u + klen + 4u + vlen;
+            if (need + 4u > srv->cfg.max_msg_bytes) {
+                (void)vireo_state_free_entry(&ent);
+                rep_err = send_status_reply(cfd, op, VIREO_ERR_TOO_LARGE, NULL, 0);
+                break;
+            }
+            uint8_t *buf = (uint8_t *)malloc(need);
+            if (!buf) {
+                (void)vireo_state_free_entry(&ent);
+                rep_err = send_status_reply(cfd, op, VIREO_ERR_NO_MEMORY, NULL, 0);
+                break;
+            }
+            uint8_t *bp = buf;
+            uint8_t *bend = buf + need;
+            vireo_put_u64(bp, ent.seq); bp += 8;
+            vireo_put_u64(bp, (uint64_t)ent.ts_ms); bp += 8;
+            int perr = put_str(&bp, bend, ent.key);
+            if (perr == VIREO_OK) perr = put_str(&bp, bend, ent.value);
+            (void)vireo_state_free_entry(&ent);
+            if (perr == VIREO_OK) {
+                rep_err = send_status_reply(cfd, op, VIREO_OK, buf, (uint32_t)(bp - buf));
+            } else {
+                rep_err = send_status_reply(cfd, op, perr, NULL, 0);
+            }
+            free(buf);
+            break;
+        }
+        case IPC_OP_STATE_DEL: {
+            if (!body || body_len < 4u) {
+                rep_err = send_status_reply(cfd, op, VIREO_ERR_INVALID_ARG, NULL, 0);
+                break;
+            }
+            const uint8_t *p = body;
+            const uint8_t *end = body + body_len;
+            char *key = NULL;
+            if (get_str(&p, end, &key) != VIREO_OK) {
+                free(key);
+                rep_err = send_status_reply(cfd, op, VIREO_ERR_CORRUPT, NULL, 0);
+                break;
+            }
+            uint64_t seq = 0;
+            int serr = vireo_state_delete(srv->db, key ? key : "", &seq);
+            free(key);
+            if (serr == VIREO_OK) {
+                uint8_t outb[8];
+                vireo_put_u64(outb, seq);
+                rep_err = send_status_reply(cfd, op, VIREO_OK, outb, 8u);
+            } else {
+                rep_err = send_status_reply(cfd, op, serr, NULL, 0);
+            }
+            break;
+        }
+        case IPC_OP_STATE_LIST: {
+            if (!body || body_len < 8u) {
+                rep_err = send_status_reply(cfd, op, VIREO_ERR_INVALID_ARG, NULL, 0);
+                break;
+            }
+            const uint8_t *p = body;
+            const uint8_t *end = body + body_len;
+            uint32_t limit = vireo_get_u32(p); p += 4;
+            char *prefix = NULL;
+            if (get_str(&p, end, &prefix) != VIREO_OK) {
+                free(prefix);
+                rep_err = send_status_reply(cfd, op, VIREO_ERR_CORRUPT, NULL, 0);
+                break;
+            }
+            vireo_state_list_t list;
+            memset(&list, 0, sizeof(list));
+            int serr = vireo_state_list(srv->db, prefix, limit, &list);
+            free(prefix);
+            if (serr != VIREO_OK) {
+                rep_err = send_status_reply(cfd, op, serr, NULL, 0);
+                break;
+            }
+            if (srv->cfg.max_msg_bytes < 8u) {
+                (void)vireo_state_free_list(&list);
+                rep_err = send_status_reply(cfd, op, VIREO_ERR_TOO_LARGE, NULL, 0);
+                break;
+            }
+            size_t cap = (size_t)srv->cfg.max_msg_bytes - 4u;
+            uint8_t *buf = (uint8_t *)malloc(cap);
+            if (!buf) {
+                (void)vireo_state_free_list(&list);
+                rep_err = send_status_reply(cfd, op, VIREO_ERR_NO_MEMORY, NULL, 0);
+                break;
+            }
+            uint8_t *bp = buf + 4u;
+            uint8_t *bend = buf + cap;
+            uint32_t packed = 0;
+            for (size_t i = 0; i < list.count; i++) {
+                const vireo_state_entry_t *e = &list.entries[i];
+                size_t klen = e->key ? strlen(e->key) : 0u;
+                size_t vlen = e->value ? strlen(e->value) : 0u;
+                size_t need = 16u + 4u + klen + 4u + vlen;
+                if ((size_t)(bend - bp) < need) break;
+                vireo_put_u64(bp, e->seq); bp += 8;
+                vireo_put_u64(bp, (uint64_t)e->ts_ms); bp += 8;
+                (void)put_str(&bp, bend, e->key);
+                (void)put_str(&bp, bend, e->value);
+                packed++;
+            }
+            vireo_put_u32(buf, packed);
+            (void)vireo_state_free_list(&list);
+            rep_err = send_status_reply(cfd, op, VIREO_OK, buf, (uint32_t)(bp - buf));
+            free(buf);
+            break;
+        }
         default:
             rep_err = send_status_reply(cfd, op, VIREO_ERR_UNSUPPORTED, NULL, 0);
             break;
@@ -1157,9 +1316,22 @@ static void *ipc_conn_worker(void *arg) {
     if (srv->cfg.restrict_uid) {
         struct ucred cred;
         socklen_t clen = sizeof(cred);
-        if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 ||
-            clen != sizeof(cred) ||
-            (uint32_t)cred.uid != srv->cfg.allowed_uid) {
+        int uid_ok = 0;
+        if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0 &&
+            clen == sizeof(cred)) {
+            uint32_t puid = (uint32_t)cred.uid;
+            if (srv->cfg.allowed_uid_count > 0) {
+                for (uint32_t i = 0; i < srv->cfg.allowed_uid_count; i++) {
+                    if (srv->cfg.allowed_uids[i] == puid) {
+                        uid_ok = 1;
+                        break;
+                    }
+                }
+            } else {
+                uid_ok = (puid == srv->cfg.allowed_uid);
+            }
+        }
+        if (!uid_ok) {
             (void)send_status_reply(cfd, IPC_OP_PING, VIREO_ERR_PERMISSION, NULL, 0);
             authed = 0;
         }
@@ -1323,7 +1495,13 @@ int vireo_ipc_server_start(vireo_db *db,
     }
     snprintf(srv->socket_path, sizeof(srv->socket_path), "%s", socket_path);
 
-    if (cfg) srv->cfg = *cfg;
+    if (cfg) {
+        if (cfg->allowed_uid_count > VIREO_IPC_MAX_ALLOWED_UIDS) {
+            free(srv);
+            return VIREO_ERR_INVALID_ARG;
+        }
+        srv->cfg = *cfg;
+    }
     if (srv->cfg.socket_mode == 0) srv->cfg.socket_mode = 0600u;
     if (srv->cfg.max_clients == 0) srv->cfg.max_clients = 8u;
     if (srv->cfg.max_clients > IPC_MAX_CLIENTS_CAP) srv->cfg.max_clients = IPC_MAX_CLIENTS_CAP;
@@ -1381,7 +1559,17 @@ int vireo_ipc_server_start(vireo_db *db,
         free(srv);
         return e;
     }
-    (void)chmod(socket_path, (mode_t)srv->cfg.socket_mode);
+    if (chmod(socket_path, (mode_t)srv->cfg.socket_mode) != 0) {
+        int e = vireo_os_errno_to_vireo(errno);
+        close(srv->listen_fd);
+        (void)unlink(socket_path);
+        close(srv->wake_fds[0]);
+        close(srv->wake_fds[1]);
+        pthread_cond_destroy(&srv->cv);
+        pthread_mutex_destroy(&srv->mu);
+        free(srv);
+        return e;
+    }
 
     if (listen(srv->listen_fd, (int)srv->cfg.max_clients) != 0) {
         int e = vireo_os_errno_to_vireo(errno);
@@ -1976,4 +2164,206 @@ int vireo_ipc_client_health(const char *socket_path, vireo_health_t *health) {
 int vireo_ipc_conn_health(vireo_ipc_conn *conn, vireo_health_t *health) {
     if (!conn) return VIREO_ERR_INVALID_ARG;
     return health_impl(conn, NULL, health);
+}
+
+static int state_put_impl(vireo_ipc_conn *conn,
+                          const char *socket_path,
+                          const char *key,
+                          const char *value,
+                          uint64_t *out_seq) {
+    if (!key || !value) return VIREO_ERR_INVALID_ARG;
+    size_t klen = strlen(key);
+    size_t vlen = strlen(value);
+    if (klen == 0 || klen > VIREO_STATE_MAX_KEY_LEN || vlen > VIREO_STATE_MAX_VAL_LEN) {
+        return klen == 0 ? VIREO_ERR_INVALID_ARG : VIREO_ERR_TOO_LARGE;
+    }
+    size_t cap = 8u + klen + vlen;
+    uint8_t *req = (uint8_t *)malloc(cap);
+    if (!req) return VIREO_ERR_NO_MEMORY;
+    uint8_t *p = req;
+    uint8_t *end = req + cap;
+    int err = put_str(&p, end, key);
+    if (err == VIREO_OK) err = put_str(&p, end, value);
+    if (err != VIREO_OK) { free(req); return err; }
+
+    int status = 0;
+    uint8_t *extra = NULL;
+    uint32_t extra_len = 0;
+    err = conn_or_path_rpc(conn, socket_path, IPC_OP_STATE_PUT, req, (uint32_t)(p - req),
+                           &status, &extra, &extra_len);
+    free(req);
+    if (err != VIREO_OK) return err;
+    if (status == VIREO_OK && out_seq) {
+        if (!extra || extra_len < 8u) { free(extra); return VIREO_ERR_CORRUPT; }
+        *out_seq = vireo_get_u64(extra);
+    }
+    free(extra);
+    return status;
+}
+
+int vireo_ipc_client_state_put(const char *socket_path, const char *key, const char *value, uint64_t *out_seq) {
+    if (!socket_path) return VIREO_ERR_INVALID_ARG;
+    return state_put_impl(NULL, socket_path, key, value, out_seq);
+}
+
+int vireo_ipc_conn_state_put(vireo_ipc_conn *conn, const char *key, const char *value, uint64_t *out_seq) {
+    if (!conn) return VIREO_ERR_INVALID_ARG;
+    return state_put_impl(conn, NULL, key, value, out_seq);
+}
+
+static int state_get_impl(vireo_ipc_conn *conn,
+                          const char *socket_path,
+                          const char *key,
+                          vireo_state_entry_t *out) {
+    if (!key || !out) return VIREO_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+    size_t klen = strlen(key);
+    if (klen == 0) return VIREO_ERR_INVALID_ARG;
+    if (klen > VIREO_STATE_MAX_KEY_LEN) return VIREO_ERR_TOO_LARGE;
+
+    size_t cap = 4u + klen;
+    uint8_t *req = (uint8_t *)malloc(cap);
+    if (!req) return VIREO_ERR_NO_MEMORY;
+    uint8_t *p = req;
+    int err = put_str(&p, req + cap, key);
+    if (err != VIREO_OK) { free(req); return err; }
+
+    int status = 0;
+    uint8_t *extra = NULL;
+    uint32_t extra_len = 0;
+    err = conn_or_path_rpc(conn, socket_path, IPC_OP_STATE_GET, req, (uint32_t)(p - req),
+                           &status, &extra, &extra_len);
+    free(req);
+    if (err != VIREO_OK) return err;
+    if (status != VIREO_OK) { free(extra); return status; }
+    if (!extra || extra_len < 24u) { free(extra); return VIREO_ERR_CORRUPT; }
+
+    const uint8_t *rp = extra;
+    const uint8_t *rend = extra + extra_len;
+    out->seq = vireo_get_u64(rp); rp += 8;
+    out->ts_ms = (int64_t)vireo_get_u64(rp); rp += 8;
+    err = get_str(&rp, rend, &out->key);
+    if (err == VIREO_OK) err = get_str(&rp, rend, &out->value);
+    free(extra);
+    if (err == VIREO_OK) {
+        if (!out->key) { out->key = (char *)calloc(1, 1); }
+        if (!out->value) { out->value = (char *)calloc(1, 1); }
+        if (!out->key || !out->value) err = VIREO_ERR_NO_MEMORY;
+    }
+    if (err != VIREO_OK) (void)vireo_state_free_entry(out);
+    return err;
+}
+
+int vireo_ipc_client_state_get(const char *socket_path, const char *key, vireo_state_entry_t *out) {
+    if (!socket_path) return VIREO_ERR_INVALID_ARG;
+    return state_get_impl(NULL, socket_path, key, out);
+}
+
+int vireo_ipc_conn_state_get(vireo_ipc_conn *conn, const char *key, vireo_state_entry_t *out) {
+    if (!conn) return VIREO_ERR_INVALID_ARG;
+    return state_get_impl(conn, NULL, key, out);
+}
+
+static int state_delete_impl(vireo_ipc_conn *conn,
+                             const char *socket_path,
+                             const char *key,
+                             uint64_t *out_seq) {
+    if (!key) return VIREO_ERR_INVALID_ARG;
+    size_t klen = strlen(key);
+    if (klen == 0) return VIREO_ERR_INVALID_ARG;
+    if (klen > VIREO_STATE_MAX_KEY_LEN) return VIREO_ERR_TOO_LARGE;
+
+    size_t cap = 4u + klen;
+    uint8_t *req = (uint8_t *)malloc(cap);
+    if (!req) return VIREO_ERR_NO_MEMORY;
+    uint8_t *p = req;
+    int err = put_str(&p, req + cap, key);
+    if (err != VIREO_OK) { free(req); return err; }
+
+    int status = 0;
+    uint8_t *extra = NULL;
+    uint32_t extra_len = 0;
+    err = conn_or_path_rpc(conn, socket_path, IPC_OP_STATE_DEL, req, (uint32_t)(p - req),
+                           &status, &extra, &extra_len);
+    free(req);
+    if (err != VIREO_OK) return err;
+    if (status == VIREO_OK && out_seq) {
+        if (!extra || extra_len < 8u) { free(extra); return VIREO_ERR_CORRUPT; }
+        *out_seq = vireo_get_u64(extra);
+    }
+    free(extra);
+    return status;
+}
+
+int vireo_ipc_client_state_delete(const char *socket_path, const char *key, uint64_t *out_seq) {
+    if (!socket_path) return VIREO_ERR_INVALID_ARG;
+    return state_delete_impl(NULL, socket_path, key, out_seq);
+}
+
+int vireo_ipc_conn_state_delete(vireo_ipc_conn *conn, const char *key, uint64_t *out_seq) {
+    if (!conn) return VIREO_ERR_INVALID_ARG;
+    return state_delete_impl(conn, NULL, key, out_seq);
+}
+
+static int state_list_impl(vireo_ipc_conn *conn,
+                           const char *socket_path,
+                           const char *prefix,
+                           uint32_t limit,
+                           vireo_state_list_t *out) {
+    if (!out) return VIREO_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+    size_t plen = prefix ? strlen(prefix) : 0u;
+    if (plen > VIREO_STATE_MAX_KEY_LEN) return VIREO_ERR_TOO_LARGE;
+
+    size_t cap = 8u + plen;
+    uint8_t *req = (uint8_t *)malloc(cap);
+    if (!req) return VIREO_ERR_NO_MEMORY;
+    uint8_t *p = req;
+    vireo_put_u32(p, limit); p += 4;
+    int err = put_str(&p, req + cap, prefix ? prefix : "");
+    if (err != VIREO_OK) { free(req); return err; }
+
+    int status = 0;
+    uint8_t *extra = NULL;
+    uint32_t extra_len = 0;
+    err = conn_or_path_rpc(conn, socket_path, IPC_OP_STATE_LIST, req, (uint32_t)(p - req),
+                           &status, &extra, &extra_len);
+    free(req);
+    if (err != VIREO_OK) return err;
+    if (status != VIREO_OK) { free(extra); return status; }
+    if (!extra || extra_len < 4u) { free(extra); return VIREO_ERR_CORRUPT; }
+
+    const uint8_t *rp = extra;
+    const uint8_t *rend = extra + extra_len;
+    uint32_t cnt = vireo_get_u32(rp); rp += 4;
+    if (cnt > 0) {
+        out->entries = (vireo_state_entry_t *)calloc(cnt, sizeof(vireo_state_entry_t));
+        if (!out->entries) { free(extra); return VIREO_ERR_NO_MEMORY; }
+        for (uint32_t i = 0; i < cnt; i++) {
+            if ((size_t)(rend - rp) < 24u) { err = VIREO_ERR_CORRUPT; break; }
+            vireo_state_entry_t *e = &out->entries[i];
+            e->seq = vireo_get_u64(rp); rp += 8;
+            e->ts_ms = (int64_t)vireo_get_u64(rp); rp += 8;
+            err = get_str(&rp, rend, &e->key);
+            if (err == VIREO_OK) err = get_str(&rp, rend, &e->value);
+            if (err != VIREO_OK) break;
+            if (!e->key) e->key = (char *)calloc(1, 1);
+            if (!e->value) e->value = (char *)calloc(1, 1);
+            if (!e->key || !e->value) { err = VIREO_ERR_NO_MEMORY; break; }
+            out->count++;
+        }
+    }
+    free(extra);
+    if (err != VIREO_OK) (void)vireo_state_free_list(out);
+    return err;
+}
+
+int vireo_ipc_client_state_list(const char *socket_path, const char *prefix, uint32_t limit, vireo_state_list_t *out) {
+    if (!socket_path) return VIREO_ERR_INVALID_ARG;
+    return state_list_impl(NULL, socket_path, prefix, limit, out);
+}
+
+int vireo_ipc_conn_state_list(vireo_ipc_conn *conn, const char *prefix, uint32_t limit, vireo_state_list_t *out) {
+    if (!conn) return VIREO_ERR_INVALID_ARG;
+    return state_list_impl(conn, NULL, prefix, limit, out);
 }

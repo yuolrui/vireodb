@@ -31,7 +31,8 @@ SRCS := src/platform/vireo_os.c \
         src/modules/vireo_sync.c \
         src/modules/vireo_upgrade.c \
         src/modules/vireo_ipc.c \
-        src/modules/vireo_sql.c
+        src/modules/vireo_sql.c \
+        src/modules/vireo_state.c
 
 OBJS     := $(patsubst src/%.c,build/obj/%.o,$(SRCS))
 PIC_OBJS := $(patsubst src/%.c,build/pic/%.o,$(SRCS))

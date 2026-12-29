@@ -1739,6 +1739,108 @@ static void test_ipc_truncation_cursor_safety(void) {
     printf("[PASS] IPC frame-truncation cursor safety (pages=%d, zero gaps/dups, oversized -> TOO_LARGE)\n", pages);
 }
 
+static void test_state_and_multi_uid_ipc(void) {
+    char dir[256], sock[256];
+    snprintf(dir, sizeof(dir), "/tmp/vireo_state_%ld", (long)getpid());
+    snprintf(sock, sizeof(sock), "/tmp/vireo_state_%ld.sock", (long)getpid());
+    rm_tree(dir);
+    unlink(sock);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE | VIREO_OPEN_ENCRYPTED;
+    cfg.has_encryption_key = 1;
+    cfg.encryption_key.key_id = 1u;
+    memset(cfg.encryption_key.bytes, 0x5A, sizeof(cfg.encryption_key.bytes));
+
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+
+    /* Direct append-only state API (encrypted at rest) */
+    uint64_t seq1 = 0, seq2 = 0, seq3 = 0, seq4 = 0;
+    assert(vireo_state_put(db, "cfg:mode", "strict", &seq1) == VIREO_OK);
+    assert(vireo_state_put(db, "cfg:mode", "balanced", &seq2) == VIREO_OK && seq2 > seq1);
+    assert(vireo_state_put(db, "cfg:owner", "ops", &seq3) == VIREO_OK);
+    assert(vireo_state_put(db, "net:mtu", "1500", &seq4) == VIREO_OK);
+
+    vireo_state_entry_t ent;
+    assert(vireo_state_get(db, "cfg:mode", &ent) == VIREO_OK);
+    assert(strcmp(ent.key, "cfg:mode") == 0 && strcmp(ent.value, "balanced") == 0 && ent.seq == seq2);
+    assert(vireo_state_free_entry(&ent) == VIREO_OK);
+
+    vireo_state_list_t lst;
+    assert(vireo_state_list(db, "cfg:", 10u, &lst) == VIREO_OK);
+    assert(lst.count == 2u);
+    assert(vireo_state_free_list(&lst) == VIREO_OK);
+
+    uint64_t dseq = 0;
+    assert(vireo_state_delete(db, "cfg:owner", &dseq) == VIREO_OK && dseq > seq4);
+    assert(vireo_state_get(db, "cfg:owner", &ent) == VIREO_ERR_NOT_FOUND);
+    assert(vireo_state_list(db, "cfg:", 10u, &lst) == VIREO_OK && lst.count == 1u);
+    assert(strcmp(lst.entries[0].key, "cfg:mode") == 0);
+    assert(vireo_state_free_list(&lst) == VIREO_OK);
+
+    /* Full edit history remains auditable in the reserved _vireo_state category. */
+    vireo_query_t hq;
+    memset(&hq, 0, sizeof(hq));
+    hq.category = VIREO_STATE_CATEGORY;
+    hq.device_id = "cfg:mode";
+    hq.order = VIREO_SORT_ASC;
+    vireo_result_t hres;
+    assert(vireo_query(db, &hq, &hres) == VIREO_OK && hres.count == 2u);
+    assert(strcmp(hres.records[0].message, "strict") == 0);
+    assert(strcmp(hres.records[1].message, "balanced") == 0);
+    vireo_free_result(&hres);
+
+    /* Invalid allowed_uid_count must fail cleanly. */
+    vireo_ipc_config_t bad_icfg;
+    memset(&bad_icfg, 0, sizeof(bad_icfg));
+    bad_icfg.allowed_uid_count = VIREO_IPC_MAX_ALLOWED_UIDS + 1u;
+    vireo_ipc_server *srv = NULL;
+    assert(vireo_ipc_server_start(db, sock, &bad_icfg, &srv) == VIREO_ERR_INVALID_ARG);
+
+    /* Multi-UID allowlist rejecting current euid must return VIREO_ERR_PERMISSION. */
+    vireo_ipc_config_t icfg;
+    memset(&icfg, 0, sizeof(icfg));
+    icfg.socket_mode = 0600u;
+    icfg.max_clients = 4u;
+    icfg.max_msg_bytes = 65536u;
+    icfg.restrict_uid = 1;
+    icfg.allowed_uids[0] = (uint32_t)geteuid() + 1000u;
+    icfg.allowed_uids[1] = (uint32_t)geteuid() + 1001u;
+    icfg.allowed_uid_count = 2u;
+    assert(vireo_ipc_server_start(db, sock, &icfg, &srv) == VIREO_OK);
+    char ver[64];
+    assert(vireo_ipc_client_ping(sock, ver, sizeof(ver)) == VIREO_ERR_PERMISSION);
+    assert(vireo_ipc_server_stop(srv) == VIREO_OK);
+
+    /* Multi-UID allowlist including current euid grants access to IPC state ops. */
+    icfg.allowed_uids[1] = (uint32_t)geteuid();
+    assert(vireo_ipc_server_start(db, sock, &icfg, &srv) == VIREO_OK);
+
+    assert(vireo_ipc_client_state_put(sock, "ipc:k1", "v1", NULL) == VIREO_OK);
+    vireo_ipc_conn *conn = NULL;
+    assert(vireo_ipc_connect(sock, 2000u, &conn) == VIREO_OK);
+    assert(vireo_ipc_conn_state_put(conn, "ipc:k1", "v2", NULL) == VIREO_OK);
+    assert(vireo_ipc_conn_state_put(conn, "ipc:k2", "v_del", NULL) == VIREO_OK);
+    assert(vireo_ipc_conn_state_get(conn, "ipc:k1", &ent) == VIREO_OK);
+    assert(strcmp(ent.value, "v2") == 0);
+    assert(vireo_state_free_entry(&ent) == VIREO_OK);
+    assert(vireo_ipc_conn_state_list(conn, "ipc:", 10u, &lst) == VIREO_OK && lst.count == 2u);
+    assert(vireo_state_free_list(&lst) == VIREO_OK);
+    assert(vireo_ipc_conn_state_delete(conn, "ipc:k2", NULL) == VIREO_OK);
+    assert(vireo_ipc_client_state_get(sock, "ipc:k2", &ent) == VIREO_ERR_NOT_FOUND);
+    assert(vireo_ipc_client_state_list(sock, "ipc:", 10u, &lst) == VIREO_OK && lst.count == 1u);
+    assert(vireo_state_free_list(&lst) == VIREO_OK);
+
+    assert(vireo_ipc_close(conn) == VIREO_OK);
+    assert(vireo_ipc_server_stop(srv) == VIREO_OK);
+    assert(vireo_close(db) == VIREO_OK);
+    unlink(sock);
+    rm_tree(dir);
+    printf("[PASS] Append-only state API (encrypted + history + tombstones) + multi-UID IPC allowlist\n");
+}
+
 int main(void) {
     test_version_and_errors();
     test_vireo_guard_aead();
@@ -1753,6 +1855,7 @@ int main(void) {
     test_ipc_concurrency_and_slow_client();
     test_sql_kv_and_ipc_keepalive();
     test_ipc_truncation_cursor_safety();
+    test_state_and_multi_uid_ipc();
     test_hardening_guards();
     printf("ALL STAGE 5 TESTS PASSED\n");
     return 0;

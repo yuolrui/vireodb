@@ -687,7 +687,8 @@ static int sync_import_internal(vireo_db *db,
 
     u64_set_destroy(&seen_keys);
     vireo_os_close(fd);
-    if (imported > 0) (void)vireo_flush(db, 0);
+    int ferr = VIREO_OK;
+    if (imported > 0) ferr = vireo_flush(db, 0);
 
     if (stats) {
         stats->imported = imported;
@@ -703,7 +704,8 @@ static int sync_import_internal(vireo_db *db,
                    (unsigned long long)imported, (unsigned long long)skipped,
                    (unsigned long long)failed, is_signed, bundle_path);
     if (err != VIREO_OK) return err;
-    return failed > 0 ? VIREO_ERR_PARTIAL_FAILURE : VIREO_OK;
+    if (failed > 0) return VIREO_ERR_PARTIAL_FAILURE;
+    return ferr;
 }
 
 int vireo_sync_import(vireo_db *db,

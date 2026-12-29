@@ -11,6 +11,7 @@ StateDirectory=vireodb
 StateDirectoryMode=0700
 Restart=on-failure
 RestartSec=2
+ExecReload=/bin/kill -HUP $MAINPID
 KillSignal=SIGTERM
 TimeoutStopSec=10
 

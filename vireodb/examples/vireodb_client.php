@@ -28,6 +28,10 @@ class VireoClient
     private const OP_AGGREGATE = 7;
     private const OP_SQL = 8;
     private const OP_SQL_EX = 9;
+    private const OP_STATE_PUT = 10;
+    private const OP_STATE_GET = 11;
+    private const OP_STATE_DEL = 12;
+    private const OP_STATE_LIST = 13;
 
     private const ER_FLAG_HAS_KV = 1;
 
@@ -240,6 +244,60 @@ class VireoClient
             throw new RuntimeException("VireoDB aggregate error: {$status}");
         }
         return self::unpackAgg($extra, 0);
+    }
+
+    public function statePut(string $key, string $value): int
+    {
+        $body = self::packStr($key) . self::packStr($value);
+        [$status, $extra] = $this->rpc(self::OP_STATE_PUT, $body);
+        if ($status !== 0) {
+            throw new RuntimeException("VireoDB statePut error: {$status}");
+        }
+        return unpack('Pseq', $extra, 0)['seq'];
+    }
+
+    public function stateGet(string $key): ?array
+    {
+        [$status, $extra] = $this->rpc(self::OP_STATE_GET, self::packStr($key));
+        if ($status === -3) { // VIREO_ERR_NOT_FOUND
+            return null;
+        }
+        if ($status !== 0) {
+            throw new RuntimeException("VireoDB stateGet error: {$status}");
+        }
+        $hdr = unpack('Pseq/qts_ms', $extra, 0);
+        [$k, $off] = self::unpackStr($extra, 16);
+        [$v, ] = self::unpackStr($extra, $off);
+        return ['key' => $k ?? '', 'value' => $v ?? '', 'seq' => $hdr['seq'], 'ts_ms' => $hdr['ts_ms']];
+    }
+
+    public function stateDelete(string $key): int
+    {
+        [$status, $extra] = $this->rpc(self::OP_STATE_DEL, self::packStr($key));
+        if ($status !== 0) {
+            throw new RuntimeException("VireoDB stateDelete error: {$status}");
+        }
+        return unpack('Pseq', $extra, 0)['seq'];
+    }
+
+    public function stateList(string $prefix = '', int $limit = 100): array
+    {
+        $body = pack('V', $limit) . self::packStr($prefix);
+        [$status, $extra] = $this->rpc(self::OP_STATE_LIST, $body);
+        if ($status !== 0) {
+            throw new RuntimeException("VireoDB stateList error: {$status}");
+        }
+        $count = unpack('Vcount', $extra, 0)['count'];
+        $off = 4;
+        $out = [];
+        for ($i = 0; $i < $count; $i++) {
+            $hdr = unpack('Pseq/qts_ms', $extra, $off);
+            $off += 16;
+            [$k, $off] = self::unpackStr($extra, $off);
+            [$v, $off] = self::unpackStr($extra, $off);
+            $out[] = ['key' => $k ?? '', 'value' => $v ?? '', 'seq' => $hdr['seq'], 'ts_ms' => $hdr['ts_ms']];
+        }
+        return $out;
     }
 
     private static function packQuery(array $f, bool $includeKv): string

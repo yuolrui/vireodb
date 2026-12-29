@@ -748,9 +748,52 @@ int vireo_sql_exec(vireo_db *db,
 /** Release resources allocated by vireo_sql_exec() or vireo_ipc_client_sql(). */
 int vireo_sql_free_result(vireo_sql_result_t *res);
 
+/* ---------------- Append-Only Versioned State (Key-Value Put/Get/Delete/List) ---------------- */
+
+#define VIREO_STATE_CATEGORY    "_vireo_state"
+#define VIREO_STATE_MAX_KEY_LEN 256u
+#define VIREO_STATE_MAX_VAL_LEN 16384u
+
+typedef struct vireo_state_entry {
+    char    *key;
+    char    *value;
+    uint64_t seq;
+    int64_t  ts_ms;
+} vireo_state_entry_t;
+
+typedef struct vireo_state_list {
+    vireo_state_entry_t *entries;
+    size_t count;
+} vireo_state_list_t;
+
+/**
+ * Append a new version for key (create or update) in the reserved append-only
+ * "_vireo_state" category. Preserves WAL durability, encryption, and hash chain.
+ */
+int vireo_state_put(vireo_db *db, const char *key, const char *value, uint64_t *out_seq);
+
+/** Retrieve the latest live version for key; returns VIREO_ERR_NOT_FOUND if absent or deleted. */
+int vireo_state_get(vireo_db *db, const char *key, vireo_state_entry_t *out);
+
+/** Append a tombstone record deleting key without mutating prior history. */
+int vireo_state_delete(vireo_db *db, const char *key, uint64_t *out_seq);
+
+/**
+ * List latest live entries matching optional key prefix (newest first).
+ * If limit == 0, defaults to 1024 entries.
+ */
+int vireo_state_list(vireo_db *db, const char *prefix, uint32_t limit, vireo_state_list_t *out);
+
+/** Release resources allocated by vireo_state_get() or vireo_ipc_*_state_get(). */
+int vireo_state_free_entry(vireo_state_entry_t *entry);
+
+/** Release resources allocated by vireo_state_list() or vireo_ipc_*_state_list(). */
+int vireo_state_free_list(vireo_state_list_t *list);
+
 /* ---------------- Stage 5: Local Controlled UDS IPC ---------------- */
 
-#define VIREO_IPC_MAX_MSG_LEN (256u * 1024u)
+#define VIREO_IPC_MAX_MSG_LEN      (256u * 1024u)
+#define VIREO_IPC_MAX_ALLOWED_UIDS 8u
 
 typedef struct vireo_ipc_server vireo_ipc_server;
 
@@ -758,8 +801,10 @@ typedef struct vireo_ipc_config {
     uint32_t socket_mode;   /* default 0600 */
     uint32_t max_clients;   /* default 8 */
     uint32_t max_msg_bytes; /* default 65536 (capped at VIREO_IPC_MAX_MSG_LEN) */
-    uint32_t allowed_uid;   /* enforced when restrict_uid != 0 */
-    int      restrict_uid;  /* 1 = allow only allowed_uid via SO_PEERCRED */
+    uint32_t allowed_uid;   /* enforced when restrict_uid != 0 and allowed_uid_count == 0 */
+    int      restrict_uid;  /* 1 = allow only allowed_uid / allowed_uids[] via SO_PEERCRED */
+    uint32_t allowed_uids[VIREO_IPC_MAX_ALLOWED_UIDS]; /* optional multi-UID allowlist */
+    uint32_t allowed_uid_count; /* count of valid entries in allowed_uids[] (0..8) */
 } vireo_ipc_config_t;
 
 /**
@@ -794,6 +839,10 @@ int vireo_ipc_client_sql(const char *socket_path,
                          vireo_sql_result_t *out);
 int vireo_ipc_client_stats(const char *socket_path, vireo_stats_t *stats);
 int vireo_ipc_client_health(const char *socket_path, vireo_health_t *health);
+int vireo_ipc_client_state_put(const char *socket_path, const char *key, const char *value, uint64_t *out_seq);
+int vireo_ipc_client_state_get(const char *socket_path, const char *key, vireo_state_entry_t *out);
+int vireo_ipc_client_state_delete(const char *socket_path, const char *key, uint64_t *out_seq);
+int vireo_ipc_client_state_list(const char *socket_path, const char *prefix, uint32_t limit, vireo_state_list_t *out);
 
 /** Persistent keep-alive UDS IPC client connection (reuse across multiple RPCs). */
 typedef struct vireo_ipc_conn vireo_ipc_conn;
@@ -819,6 +868,10 @@ int vireo_ipc_conn_sql(vireo_ipc_conn *conn,
                        vireo_sql_result_t *out);
 int vireo_ipc_conn_stats(vireo_ipc_conn *conn, vireo_stats_t *stats);
 int vireo_ipc_conn_health(vireo_ipc_conn *conn, vireo_health_t *health);
+int vireo_ipc_conn_state_put(vireo_ipc_conn *conn, const char *key, const char *value, uint64_t *out_seq);
+int vireo_ipc_conn_state_get(vireo_ipc_conn *conn, const char *key, vireo_state_entry_t *out);
+int vireo_ipc_conn_state_delete(vireo_ipc_conn *conn, const char *key, uint64_t *out_seq);
+int vireo_ipc_conn_state_list(vireo_ipc_conn *conn, const char *prefix, uint32_t limit, vireo_state_list_t *out);
 
 #ifdef __cplusplus
 }

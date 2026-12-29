@@ -12,10 +12,13 @@
 
 static volatile sig_atomic_t g_serve_stop = 0;
 static volatile sig_atomic_t g_serve_flush = 0;
+static volatile sig_atomic_t g_serve_maint = 0;
 
 static void on_serve_signal(int sig) {
     if (sig == SIGHUP) {
         g_serve_flush = 1;
+    } else if (sig == SIGUSR1) {
+        g_serve_maint = 1;
     } else {
         g_serve_stop = 1;
     }
@@ -32,6 +35,8 @@ typedef struct cli_opts {
     uint32_t socket_mode;
     int has_allow_uid;
     uint32_t allow_uid;
+    uint32_t allow_uids[VIREO_IPC_MAX_ALLOWED_UIDS];
+    uint32_t allow_uid_count;
     uint32_t max_msg_bytes;
     uint32_t max_clients;
     uint64_t max_mem_bytes;
@@ -142,7 +147,7 @@ static void print_usage(const char *prog) {
         "  --sign-key-id <id>     HMAC signing key ID (uint32, for sync-*)\n"
         "  --redact               Mask sensitive fields (IP/user/session/request) on export/sql\n"
         "  --socket-mode <octal>  AF_UNIX socket mode for serve (default 0600)\n"
-        "  --allow-uid <uid>      Allowed peer UID for serve (default: current euid)\n"
+        "  --allow-uid <uid>      Allowed peer UID for serve (repeatable up to 8; default: euid)\n"
         "  --max-msg-bytes <n>    Max IPC frame payload bytes for serve (default 65536)\n"
         "  --max-clients <n>      Max concurrent IPC clients for serve (1..64, default 8)\n"
         "  --max-mem-bytes <n>    Hard memory budget in bytes for serve (min 65536)\n"
@@ -158,12 +163,20 @@ static void print_usage(const char *prog) {
         "  recent <db_dir> [category|all] [limit]\n"
         "  export <db_dir> [category|all] [limit]\n"
         "  sql <db_dir> <statement>\n"
+        "  state-put <db_dir> <key> <value>\n"
+        "  state-get <db_dir> <key>\n"
+        "  state-del <db_dir> <key>\n"
+        "  state-list <db_dir> [prefix] [limit]\n"
         "  serve <db_dir> <socket_path>\n"
         "  ping <socket_path>\n"
         "  ipc-stats <socket_path>\n"
         "  ipc-health <socket_path>\n"
         "  ipc-recent <socket_path> [category|all] [limit]\n"
         "  ipc-sql <socket_path> <statement>\n"
+        "  ipc-state-put <socket_path> <key> <value>\n"
+        "  ipc-state-get <socket_path> <key>\n"
+        "  ipc-state-del <socket_path> <key>\n"
+        "  ipc-state-list <socket_path> [prefix] [limit]\n"
         "  verify <db_dir>\n"
         "  verify-backup <backup_dir>\n"
         "  rebuild-index <db_dir> [part_id]\n"
@@ -472,10 +485,18 @@ static int parse_args(int argc, char **argv, cli_opts_t *opts, char **pos, int *
             }
             opts->socket_mode = (uint32_t)mv;
         } else if (strcmp(argv[i], "--allow-uid") == 0 && i + 1 < argc) {
-            if (parse_u32_strict(argv[++i], &opts->allow_uid) != VIREO_OK) {
+            uint32_t uid = 0;
+            if (parse_u32_strict(argv[++i], &uid) != VIREO_OK) {
                 fprintf(stderr, "error: invalid --allow-uid value\n");
                 return VIREO_ERR_INVALID_ARG;
             }
+            if (opts->allow_uid_count >= VIREO_IPC_MAX_ALLOWED_UIDS) {
+                fprintf(stderr, "error: at most %u --allow-uid options allowed\n",
+                        VIREO_IPC_MAX_ALLOWED_UIDS);
+                return VIREO_ERR_INVALID_ARG;
+            }
+            opts->allow_uids[opts->allow_uid_count++] = uid;
+            opts->allow_uid = opts->allow_uids[0];
             opts->has_allow_uid = 1;
         } else if (strcmp(argv[i], "--max-msg-bytes") == 0 && i + 1 < argc) {
             if (parse_u32_strict(argv[++i], &opts->max_msg_bytes) != VIREO_OK ||
@@ -832,6 +853,120 @@ int main(int argc, char **argv) {
         goto out;
     }
 
+    if (strcmp(cmd, "state-put") == 0 && npos >= 4) {
+        vireo_db *db = NULL;
+        if (open_db(pos[1], VIREO_OPEN_CREATE, &opts, &db) != VIREO_OK) goto out;
+        uint64_t seq = 0;
+        int err = vireo_state_put(db, pos[2], pos[3], &seq);
+        vireo_close(db);
+        if (err != VIREO_OK) { fprintf(stderr, "error: vireo_state_put: %s\n", vireo_strerror(err)); goto out; }
+        printf("{\"seq\":%llu}\n", (unsigned long long)seq);
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "state-get") == 0 && npos >= 3) {
+        vireo_db *db = NULL;
+        if (open_db(pos[1], VIREO_OPEN_READ_ONLY, &opts, &db) != VIREO_OK) goto out;
+        vireo_state_entry_t ent;
+        int err = vireo_state_get(db, pos[2], &ent);
+        vireo_close(db);
+        if (err != VIREO_OK) { fprintf(stderr, "error: vireo_state_get: %s\n", vireo_strerror(err)); goto out; }
+        fputs("{\"key\":", stdout); fprint_json_str(stdout, ent.key);
+        fputs(",\"value\":", stdout); fprint_json_str(stdout, ent.value);
+        printf(",\"seq\":%llu,\"ts_ms\":%lld}\n", (unsigned long long)ent.seq, (long long)ent.ts_ms);
+        (void)vireo_state_free_entry(&ent);
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "state-del") == 0 && npos >= 3) {
+        vireo_db *db = NULL;
+        if (open_db(pos[1], 0u, &opts, &db) != VIREO_OK) goto out;
+        uint64_t seq = 0;
+        int err = vireo_state_delete(db, pos[2], &seq);
+        vireo_close(db);
+        if (err != VIREO_OK) { fprintf(stderr, "error: vireo_state_delete: %s\n", vireo_strerror(err)); goto out; }
+        printf("{\"deleted_seq\":%llu}\n", (unsigned long long)seq);
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "state-list") == 0 && npos >= 2) {
+        const char *prefix = (npos >= 3 && strcmp(pos[2], "*") != 0) ? pos[2] : NULL;
+        uint32_t limit = 100u;
+        if (npos >= 4 && parse_u32_strict(pos[3], &limit) != VIREO_OK) {
+            fprintf(stderr, "error: invalid limit value '%s'\n", pos[3]);
+            goto out;
+        }
+        vireo_db *db = NULL;
+        if (open_db(pos[1], VIREO_OPEN_READ_ONLY, &opts, &db) != VIREO_OK) goto out;
+        vireo_state_list_t list;
+        int err = vireo_state_list(db, prefix, limit, &list);
+        vireo_close(db);
+        if (err != VIREO_OK) { fprintf(stderr, "error: vireo_state_list: %s\n", vireo_strerror(err)); goto out; }
+        for (size_t i = 0; i < list.count; i++) {
+            const vireo_state_entry_t *e = &list.entries[i];
+            fputs("{\"key\":", stdout); fprint_json_str(stdout, e->key);
+            fputs(",\"value\":", stdout); fprint_json_str(stdout, e->value);
+            printf(",\"seq\":%llu,\"ts_ms\":%lld}\n", (unsigned long long)e->seq, (long long)e->ts_ms);
+        }
+        (void)vireo_state_free_list(&list);
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "ipc-state-put") == 0 && npos >= 4) {
+        uint64_t seq = 0;
+        int err = vireo_ipc_client_state_put(pos[1], pos[2], pos[3], &seq);
+        if (err != VIREO_OK) { fprintf(stderr, "error: vireo_ipc_client_state_put(%s): %s\n", pos[1], vireo_strerror(err)); goto out; }
+        printf("{\"seq\":%llu}\n", (unsigned long long)seq);
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "ipc-state-get") == 0 && npos >= 3) {
+        vireo_state_entry_t ent;
+        int err = vireo_ipc_client_state_get(pos[1], pos[2], &ent);
+        if (err != VIREO_OK) { fprintf(stderr, "error: vireo_ipc_client_state_get(%s): %s\n", pos[1], vireo_strerror(err)); goto out; }
+        fputs("{\"key\":", stdout); fprint_json_str(stdout, ent.key);
+        fputs(",\"value\":", stdout); fprint_json_str(stdout, ent.value);
+        printf(",\"seq\":%llu,\"ts_ms\":%lld}\n", (unsigned long long)ent.seq, (long long)ent.ts_ms);
+        (void)vireo_state_free_entry(&ent);
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "ipc-state-del") == 0 && npos >= 3) {
+        uint64_t seq = 0;
+        int err = vireo_ipc_client_state_delete(pos[1], pos[2], &seq);
+        if (err != VIREO_OK) { fprintf(stderr, "error: vireo_ipc_client_state_delete(%s): %s\n", pos[1], vireo_strerror(err)); goto out; }
+        printf("{\"deleted_seq\":%llu}\n", (unsigned long long)seq);
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "ipc-state-list") == 0 && npos >= 2) {
+        const char *prefix = (npos >= 3 && strcmp(pos[2], "*") != 0) ? pos[2] : NULL;
+        uint32_t limit = 100u;
+        if (npos >= 4 && parse_u32_strict(pos[3], &limit) != VIREO_OK) {
+            fprintf(stderr, "error: invalid limit value '%s'\n", pos[3]);
+            goto out;
+        }
+        vireo_state_list_t list;
+        int err = vireo_ipc_client_state_list(pos[1], prefix, limit, &list);
+        if (err != VIREO_OK) { fprintf(stderr, "error: vireo_ipc_client_state_list(%s): %s\n", pos[1], vireo_strerror(err)); goto out; }
+        for (size_t i = 0; i < list.count; i++) {
+            const vireo_state_entry_t *e = &list.entries[i];
+            fputs("{\"key\":", stdout); fprint_json_str(stdout, e->key);
+            fputs(",\"value\":", stdout); fprint_json_str(stdout, e->value);
+            printf(",\"seq\":%llu,\"ts_ms\":%lld}\n", (unsigned long long)e->seq, (long long)e->ts_ms);
+        }
+        (void)vireo_state_free_list(&list);
+        rc = 0;
+        goto out;
+    }
+
     if (strcmp(cmd, "serve") == 0 && npos >= 3) {
         vireo_config_t cfg;
         vireo_config_init(&cfg);
@@ -859,7 +994,13 @@ int main(int argc, char **argv) {
         icfg.max_clients = opts.max_clients ? opts.max_clients : 8u;
         icfg.max_msg_bytes = opts.max_msg_bytes ? opts.max_msg_bytes : 65536u;
         icfg.restrict_uid = 1;
-        icfg.allowed_uid = opts.has_allow_uid ? opts.allow_uid : (uint32_t)geteuid();
+        if (opts.allow_uid_count > 0) {
+            icfg.allowed_uid = opts.allow_uids[0];
+            icfg.allowed_uid_count = opts.allow_uid_count;
+            memcpy(icfg.allowed_uids, opts.allow_uids, sizeof(uint32_t) * opts.allow_uid_count);
+        } else {
+            icfg.allowed_uid = (uint32_t)geteuid();
+        }
 
         vireo_ipc_server *srv = NULL;
         err = vireo_ipc_server_start(db, pos[2], &icfg, &srv);
@@ -871,11 +1012,13 @@ int main(int argc, char **argv) {
 
         g_serve_stop = 0;
         g_serve_flush = 0;
+        g_serve_maint = 0;
         sigset_t block_set, old_set;
         sigemptyset(&block_set);
         sigaddset(&block_set, SIGINT);
         sigaddset(&block_set, SIGTERM);
         sigaddset(&block_set, SIGHUP);
+        sigaddset(&block_set, SIGUSR1);
         (void)sigprocmask(SIG_BLOCK, &block_set, &old_set);
 
         struct sigaction sa;
@@ -885,6 +1028,7 @@ int main(int argc, char **argv) {
         (void)sigaction(SIGINT, &sa, NULL);
         (void)sigaction(SIGTERM, &sa, NULL);
         (void)sigaction(SIGHUP, &sa, NULL);
+        (void)sigaction(SIGUSR1, &sa, NULL);
 
         printf("listening=%s mode=%04o allowed_uid=%u max_clients=%u max_msg_bytes=%u sync_mode=%d\n",
                pos[2], (unsigned)icfg.socket_mode, icfg.allowed_uid,
@@ -895,14 +1039,30 @@ int main(int argc, char **argv) {
             (void)sigsuspend(&old_set);
             if (g_serve_flush) {
                 g_serve_flush = 0;
-                (void)vireo_flush(db, 1);
+                int ferr = vireo_flush(db, 1);
+                if (ferr != VIREO_OK) {
+                    fprintf(stderr, "error: SIGHUP flush failed: %s\n", vireo_strerror(ferr));
+                }
+            }
+            if (g_serve_maint) {
+                g_serve_maint = 0;
+                int merr = vireo_run_maintenance(db);
+                if (merr != VIREO_OK) {
+                    fprintf(stderr, "error: SIGUSR1 maintenance failed: %s\n", vireo_strerror(merr));
+                }
             }
         }
         (void)sigprocmask(SIG_SETMASK, &old_set, NULL);
 
-        (void)vireo_ipc_server_stop(srv);
-        (void)vireo_close(db);
-        rc = 0;
+        int stop_err = vireo_ipc_server_stop(srv);
+        if (stop_err != VIREO_OK) {
+            fprintf(stderr, "error: vireo_ipc_server_stop: %s\n", vireo_strerror(stop_err));
+        }
+        int close_err = vireo_close(db);
+        if (close_err != VIREO_OK) {
+            fprintf(stderr, "error: vireo_close: %s\n", vireo_strerror(close_err));
+        }
+        rc = (stop_err == VIREO_OK && close_err == VIREO_OK) ? 0 : 1;
         goto out;
     }
 

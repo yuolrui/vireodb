@@ -16,6 +16,10 @@ OP_QUERY = 6
 OP_AGGREGATE = 7
 OP_SQL = 8
 OP_SQL_EX = 9
+OP_STATE_PUT = 10
+OP_STATE_GET = 11
+OP_STATE_DEL = 12
+OP_STATE_LIST = 13
 
 ER_FLAG_HAS_KV = 1
 
@@ -418,6 +422,48 @@ class VireoClient:
             raise RuntimeError(f"vireo aggregate error: {status}")
         return _unpack_agg(extra, 0)
 
+    def state_put(self, key: str, value: str) -> int:
+        body = _pack_str(key) + _pack_str(value)
+        status, extra = self._rpc(OP_STATE_PUT, body)
+        if status != 0:
+            raise RuntimeError(f"vireo state_put error: {status}")
+        (seq,) = struct.unpack_from("<Q", extra, 0)
+        return seq
+
+    def state_get(self, key: str) -> dict | None:
+        status, extra = self._rpc(OP_STATE_GET, _pack_str(key))
+        if status == -3:  # VIREO_ERR_NOT_FOUND
+            return None
+        if status != 0:
+            raise RuntimeError(f"vireo state_get error: {status}")
+        seq, ts_ms = struct.unpack_from("<Qq", extra, 0)
+        k, off = _unpack_str(extra, 16)
+        v, _ = _unpack_str(extra, off)
+        return {"key": k or "", "value": v or "", "seq": seq, "ts_ms": ts_ms}
+
+    def state_delete(self, key: str) -> int:
+        status, extra = self._rpc(OP_STATE_DEL, _pack_str(key))
+        if status != 0:
+            raise RuntimeError(f"vireo state_delete error: {status}")
+        (seq,) = struct.unpack_from("<Q", extra, 0)
+        return seq
+
+    def state_list(self, prefix: str = "", limit: int = 100) -> list[dict]:
+        body = struct.pack("<I", limit) + _pack_str(prefix)
+        status, extra = self._rpc(OP_STATE_LIST, body)
+        if status != 0:
+            raise RuntimeError(f"vireo state_list error: {status}")
+        (count,) = struct.unpack_from("<I", extra, 0)
+        off = 4
+        out = []
+        for _ in range(count):
+            seq, ts_ms = struct.unpack_from("<Qq", extra, off)
+            off += 16
+            k, off = _unpack_str(extra, off)
+            v, off = _unpack_str(extra, off)
+            out.append({"key": k or "", "value": v or "", "seq": seq, "ts_ms": ts_ms})
+        return out
+
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
@@ -497,5 +543,16 @@ if __name__ == "__main__":
         assert len(qpage2["rows"]) == 2 and qpage2["rows"][1]["kv"] == {"env": "prod", "port": 8443}
         qagg = kclient.aggregate({"category": "audit"}, group_by=GROUP_LEVEL)
         assert qagg["total_count"] == 4 and len(qagg["buckets"]) >= 2
+        s1 = kclient.state_put("cfg:mode", "strict")
+        s2 = kclient.state_put("cfg:mode", "balanced")
+        s3 = kclient.state_put("cfg:owner", "ops")
+        assert s2 > s1 and s3 > s2
+        ent = kclient.state_get("cfg:mode")
+        assert ent is not None and ent["value"] == "balanced"
+        lst = kclient.state_list("cfg:", limit=10)
+        assert len(lst) == 2 and {e["key"] for e in lst} == {"cfg:mode", "cfg:owner"}
+        kclient.state_delete("cfg:owner")
+        assert kclient.state_get("cfg:owner") is None
+        assert len(kclient.state_list("cfg:", limit=10)) == 1
         assert kclient.ping() == "0.3.0"
-    print(f"[PASS] Python VIPC client (short + keep-alive + query/agg + kv) verified against vireodb {ver}")
+    print(f"[PASS] Python VIPC client (short + keep-alive + query/agg + kv + state) verified against vireodb {ver}")
