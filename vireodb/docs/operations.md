@@ -38,7 +38,8 @@ vireoctl partitions <db_dir>
 vireoctl recent <db_dir> [category|all] [limit]
 vireoctl [--redact] export <db_dir> [category|all] [limit]
 vireoctl [--redact] sql <db_dir> "<SELECT ... | INSERT ...>"
-vireoctl [--socket-mode 0600] [--allow-uid <uid>] [--max-msg-bytes <n>] [--max-clients <n>] serve <db_dir> <socket_path>
+vireoctl [--socket-mode 0600] [--allow-uid <uid>] [--max-msg-bytes <n>] [--max-clients <n>] [--max-mem-bytes <n>] [--max-open-fds <n>] [--sync-mode full|batch|buffer] [--log-file <path>] serve <db_dir> <socket_path>
+# 运行期向 vireoctl serve 发送 SIGHUP 可触发立即 fsync 刷盘而不中断服务
 vireoctl ping <socket_path>
 vireoctl ipc-stats <socket_path>
 vireoctl ipc-health <socket_path>

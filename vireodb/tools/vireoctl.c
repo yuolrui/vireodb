@@ -11,10 +11,14 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t g_serve_stop = 0;
+static volatile sig_atomic_t g_serve_flush = 0;
 
 static void on_serve_signal(int sig) {
-    (void)sig;
-    g_serve_stop = 1;
+    if (sig == SIGHUP) {
+        g_serve_flush = 1;
+    } else {
+        g_serve_stop = 1;
+    }
 }
 
 typedef struct cli_opts {
@@ -30,6 +34,11 @@ typedef struct cli_opts {
     uint32_t allow_uid;
     uint32_t max_msg_bytes;
     uint32_t max_clients;
+    uint64_t max_mem_bytes;
+    uint32_t max_open_fds;
+    int has_sync_mode;
+    vireo_sync_mode_t sync_mode;
+    const char *log_file;
 } cli_opts_t;
 
 static const char *part_state_name(vireo_part_state_t st) {
@@ -135,7 +144,11 @@ static void print_usage(const char *prog) {
         "  --socket-mode <octal>  AF_UNIX socket mode for serve (default 0600)\n"
         "  --allow-uid <uid>      Allowed peer UID for serve (default: current euid)\n"
         "  --max-msg-bytes <n>    Max IPC frame payload bytes for serve (default 65536)\n"
-        "  --max-clients <n>      Max concurrent IPC clients for serve (1..64, default 8)\n\n"
+        "  --max-clients <n>      Max concurrent IPC clients for serve (1..64, default 8)\n"
+        "  --max-mem-bytes <n>    Hard memory budget in bytes for serve (min 65536)\n"
+        "  --max-open-fds <n>     Max open partition FDs for serve (min 4)\n"
+        "  --sync-mode <mode>     Durability mode for serve: full|batch|buffer\n"
+        "  --log-file <path>      Optional rotating self-log file path for serve\n\n"
         "Commands:\n"
         "  version\n"
         "  info <db_dir>\n"
@@ -476,6 +489,30 @@ static int parse_args(int argc, char **argv, cli_opts_t *opts, char **pos, int *
                 fprintf(stderr, "error: --max-clients must be in 1..64\n");
                 return VIREO_ERR_INVALID_ARG;
             }
+        } else if (strcmp(argv[i], "--max-mem-bytes") == 0 && i + 1 < argc) {
+            if (parse_u64_strict(argv[++i], &opts->max_mem_bytes) != VIREO_OK ||
+                opts->max_mem_bytes < 65536ull) {
+                fprintf(stderr, "error: --max-mem-bytes must be >= 65536\n");
+                return VIREO_ERR_INVALID_ARG;
+            }
+        } else if (strcmp(argv[i], "--max-open-fds") == 0 && i + 1 < argc) {
+            if (parse_u32_strict(argv[++i], &opts->max_open_fds) != VIREO_OK ||
+                opts->max_open_fds < 4u) {
+                fprintf(stderr, "error: --max-open-fds must be >= 4\n");
+                return VIREO_ERR_INVALID_ARG;
+            }
+        } else if (strcmp(argv[i], "--sync-mode") == 0 && i + 1 < argc) {
+            const char *sm = argv[++i];
+            if (strcmp(sm, "full") == 0) opts->sync_mode = VIREO_SYNC_FULL;
+            else if (strcmp(sm, "batch") == 0) opts->sync_mode = VIREO_SYNC_BATCH;
+            else if (strcmp(sm, "buffer") == 0) opts->sync_mode = VIREO_SYNC_BUFFER;
+            else {
+                fprintf(stderr, "error: --sync-mode must be full, batch, or buffer\n");
+                return VIREO_ERR_INVALID_ARG;
+            }
+            opts->has_sync_mode = 1;
+        } else if (strcmp(argv[i], "--log-file") == 0 && i + 1 < argc) {
+            opts->log_file = argv[++i];
         } else if (strncmp(argv[i], "--", 2) == 0) {
             fprintf(stderr, "error: unknown or incomplete option %s\n", argv[i]);
             return VIREO_ERR_INVALID_ARG;
@@ -800,6 +837,10 @@ int main(int argc, char **argv) {
         vireo_config_init(&cfg);
         cfg.open_flags = VIREO_OPEN_CREATE;
         cfg.bg_auto_flush = 1;
+        if (opts.max_mem_bytes > 0) cfg.max_memory_bytes = (size_t)opts.max_mem_bytes;
+        if (opts.max_open_fds > 0) cfg.max_open_fds = opts.max_open_fds;
+        if (opts.has_sync_mode) cfg.sync_mode = opts.sync_mode;
+        if (opts.log_file) cfg.log_file_path = opts.log_file;
         if (opts.has_key) {
             cfg.open_flags |= VIREO_OPEN_ENCRYPTED;
             cfg.has_encryption_key = 1;
@@ -829,10 +870,12 @@ int main(int argc, char **argv) {
         }
 
         g_serve_stop = 0;
+        g_serve_flush = 0;
         sigset_t block_set, old_set;
         sigemptyset(&block_set);
         sigaddset(&block_set, SIGINT);
         sigaddset(&block_set, SIGTERM);
+        sigaddset(&block_set, SIGHUP);
         (void)sigprocmask(SIG_BLOCK, &block_set, &old_set);
 
         struct sigaction sa;
@@ -841,14 +884,19 @@ int main(int argc, char **argv) {
         sigemptyset(&sa.sa_mask);
         (void)sigaction(SIGINT, &sa, NULL);
         (void)sigaction(SIGTERM, &sa, NULL);
+        (void)sigaction(SIGHUP, &sa, NULL);
 
-        printf("listening=%s mode=%04o allowed_uid=%u max_clients=%u max_msg_bytes=%u\n",
+        printf("listening=%s mode=%04o allowed_uid=%u max_clients=%u max_msg_bytes=%u sync_mode=%d\n",
                pos[2], (unsigned)icfg.socket_mode, icfg.allowed_uid,
-               icfg.max_clients, icfg.max_msg_bytes);
+               icfg.max_clients, icfg.max_msg_bytes, (int)cfg.sync_mode);
         fflush(stdout);
 
         while (!g_serve_stop) {
             (void)sigsuspend(&old_set);
+            if (g_serve_flush) {
+                g_serve_flush = 0;
+                (void)vireo_flush(db, 1);
+            }
         }
         (void)sigprocmask(SIG_SETMASK, &old_set, NULL);
 

@@ -52,7 +52,7 @@ static void log_rotate_locked(vireo_logger_t *logger) {
         }
     }
 
-    int fd = open(logger->log_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND,
+    int fd = open(logger->log_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC,
                   (mode_t)(logger->log_file_mode ? logger->log_file_mode : 0600u));
     logger->log_fd = fd;
     logger->log_bytes = 0u;
@@ -70,7 +70,7 @@ int vireo_log_open_file(vireo_logger_t *logger,
     if (logger->file_mu_init) vireo_log_close_file(logger);
 
     uint32_t mode = file_mode ? file_mode : 0600u;
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, (mode_t)mode);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, (mode_t)mode);
     if (fd < 0) return vireo_os_errno_to_vireo(errno);
 
     struct stat st;

@@ -70,7 +70,7 @@
 | `test_unit` | PASS | PASS | CRC32/SHA-256、记录编解码（含 CRC 优先于版本校验）、内存硬上限与防溢出 LRU 缓存、LZ77 往返、路径安全与布隆过滤、索引加载校验、原子 `.bak`、轮转自日志 |
 | `test_integration` | PASS | PASS | 增删查改/聚合/游标/最近查询、分区滚动/归档/索引重建/删除、多线程并发与多进程 `fcntl` 锁、内置后台自动刷盘/定时维护与暂停恢复 |
 | `test_fault_injection` | PASS | PASS | 损坏块尾部隔离与 WAL 重放、`meta.json`/manifest `.bak` 回退、损坏索引降级、磁盘满/删除中断/时钟回拨/OOM、批次哈希链回滚、WAL 重放链尾连续性、并发归档校验与维护、真实子进程 `SIGKILL` 断电恢复与 `EMFILE` 句柄耗尽保护 |
-| `test_stage5` | PASS | PASS | 版本与错误码、VireoGuard AEAD、透明加密库、原子密钥轮换与 `.vza` 篡改检出、密钥轮换崩溃前滚日志（`manifest/rekey.journal`）、并发归档读与无 manifest 抢救模式、VireoSync（含签名 v2、已归档去重与只读快速失败）、升级检查与元数据快照、VireoIPC `AF_UNIX` + `SO_PEERCRED`、轻量参数化 SQL 子集（含 `kv('key')` 过滤）与扩展 IPC（查询/聚合/SQL）、IPC 并发工作线程（慢连接隔离 + `max_clients` 限流拒绝 + 长连接复用与即时停机唤醒）、硬边界回归 |
+| `test_stage5` | PASS | PASS | 版本与错误码、VireoGuard AEAD、透明加密库、原子密钥轮换与 `.vza` 篡改检出、密钥轮换崩溃前滚日志（`manifest/rekey.journal`）、并发归档读与无 manifest 抢救模式、VireoSync（含签名 v2、已归档去重与只读快速失败）、升级检查与元数据快照、VireoIPC `AF_UNIX` + `SO_PEERCRED`、轻量参数化 SQL 子集与 `kv('key')` 读写/5 种值类型 IPC 回传、扩展 IPC（查询/聚合/SQL_EX/`conn_*` 长连接复用/即时停机唤醒）、IPC 并发工作线程（慢连接隔离 + `max_clients` 限流拒绝 + 瞬态 `accept` 错误退避 + `FD_CLOEXEC`）、帧截断游标续传与超限单行 `TOO_LARGE`、硬边界回归 |
 
-- **`make install DESTDIR=...` 打包校验**：`vireodb.h`、`libvireodb.a`（289,304 B）、`libvireodb.so`（210,160 B）、`vireoctl`（219,152 B）与 `vireodb.pc` 安装权限正常；独立程序 `examples/basic_usage.c` 分别针对安装后的静态库与动态库以 `-std=c11 -O2 -Wall -Wextra -Werror -Wpedantic` 编译运行通过。
+- **`make install DESTDIR=...` 打包校验**：`vireodb.h`（30,779 B）、`libvireodb.a`（299,524 B）、`libvireodb.so`（219,272 B）、`vireoctl`（232,504 B）与 `vireodb.pc`（251 B）安装权限正常；独立程序 `examples/basic_usage.c` 分别针对安装后的静态库与动态库以 `-std=c11 -O2 -Wall -Wextra -Werror -Wpedantic` 编译运行通过。
 - 全部构建与测试在 `-std=c11 -Wall -Wextra -Werror -Wpedantic` 下零警告通过。

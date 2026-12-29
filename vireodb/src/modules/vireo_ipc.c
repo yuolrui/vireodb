@@ -7,6 +7,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -74,6 +75,20 @@ typedef struct ipc_conn_arg {
     int cfd;
     int slot;
 } ipc_conn_arg_t;
+
+static void set_cloexec(int fd) {
+    int flags = fcntl(fd, F_GETFD);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+}
+
+static void set_nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+}
 
 static int write_exact(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
@@ -1187,9 +1202,18 @@ static void *ipc_worker(void *arg) {
         if (pfds[0].revents & POLLIN) {
             int cfd = accept(srv->listen_fd, NULL, NULL);
             if (cfd < 0) {
-                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK ||
+                    errno == ECONNABORTED || errno == EPROTO) {
+                    continue;
+                }
+                if (errno == EMFILE || errno == ENFILE ||
+                    errno == ENOBUFS || errno == ENOMEM) {
+                    (void)poll(NULL, 0, 10);
+                    continue;
+                }
                 break;
             }
+            set_cloexec(cfd);
 
             pthread_mutex_lock(&srv->mu);
             if (!srv->stop_flag && srv->active_clients >= srv->cfg.max_clients) {
@@ -1326,6 +1350,9 @@ int vireo_ipc_server_start(vireo_db *db,
         free(srv);
         return e;
     }
+    set_cloexec(srv->wake_fds[0]);
+    set_cloexec(srv->wake_fds[1]);
+    set_nonblock(srv->wake_fds[1]);
 
     srv->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (srv->listen_fd < 0) {
@@ -1337,6 +1364,7 @@ int vireo_ipc_server_start(vireo_db *db,
         free(srv);
         return e;
     }
+    set_cloexec(srv->listen_fd);
 
     (void)unlink(socket_path);
     memset(&addr, 0, sizeof(addr));
@@ -1474,6 +1502,7 @@ static int dial_uds(const char *socket_path, uint32_t timeout_ms, int *out_fd) {
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return vireo_os_errno_to_vireo(errno);
+    set_cloexec(fd);
 
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
