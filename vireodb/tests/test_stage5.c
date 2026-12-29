@@ -13,7 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 static void rm_tree(const char *path) {
@@ -1841,6 +1843,64 @@ static void test_state_and_multi_uid_ipc(void) {
     printf("[PASS] Append-only state API (encrypted + history + tombstones) + multi-UID IPC allowlist\n");
 }
 
+static void test_ipc_idle_keepalive_and_no_op0(void) {
+    char dir[256], sock[104];
+    snprintf(dir, sizeof(dir), "/tmp/vireo_idle_ka_%ld", (long)getpid());
+    snprintf(sock, sizeof(sock), "/tmp/vireo_idle_ka_%ld.sock", (long)getpid());
+    rm_tree(dir);
+    unlink(sock);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE;
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+
+    vireo_ipc_config_t icfg;
+    memset(&icfg, 0, sizeof(icfg));
+    icfg.socket_mode = 0600u;
+    icfg.max_clients = 4u;
+    icfg.max_msg_bytes = 65536u;
+    icfg.restrict_uid = 1;
+    icfg.allowed_uid = (uint32_t)geteuid();
+    vireo_ipc_server *srv = NULL;
+    assert(vireo_ipc_server_start(db, sock, &icfg, &srv) == VIREO_OK);
+
+    /* 1. Keep-alive connection must survive > 2s idle without being dropped. */
+    vireo_ipc_conn *conn = NULL;
+    assert(vireo_ipc_connect(sock, 2000u, &conn) == VIREO_OK);
+    char ver[64];
+    assert(vireo_ipc_conn_ping(conn, ver, sizeof(ver)) == VIREO_OK && strcmp(ver, "0.3.0") == 0);
+    struct timespec nap = { 2, 500000000L }; /* 2.5 s > legacy 2 s SO_RCVTIMEO */
+    (void)nanosleep(&nap, NULL);
+    memset(ver, 0, sizeof(ver));
+    assert(vireo_ipc_conn_ping(conn, ver, sizeof(ver)) == VIREO_OK && strcmp(ver, "0.3.0") == 0);
+    assert(vireo_ipc_close(conn) == VIREO_OK);
+
+    /* 2. Partial header stalling past 2s must close silently (no unsolicited opcode=0 frame). */
+    int raw = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(raw >= 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock);
+    assert(connect(raw, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    uint8_t partial[4] = { 0x56, 0x49, 0x50, 0x43 };
+    assert(send(raw, partial, sizeof(partial), 0) == (ssize_t)sizeof(partial));
+    struct timeval tv = { 4, 0 };
+    (void)setsockopt(raw, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    uint8_t rbuf[32];
+    ssize_t rn = recv(raw, rbuf, sizeof(rbuf), 0);
+    assert(rn == 0); /* clean EOF, zero unsolicited bytes */
+    close(raw);
+
+    assert(vireo_ipc_server_stop(srv) == VIREO_OK);
+    assert(vireo_close(db) == VIREO_OK);
+    unlink(sock);
+    rm_tree(dir);
+    printf("[PASS] IPC idle keep-alive (>2.5s) + partial-header silent close (no op=0 frame)\n");
+}
+
 int main(void) {
     test_version_and_errors();
     test_vireo_guard_aead();
@@ -1856,6 +1916,7 @@ int main(void) {
     test_sql_kv_and_ipc_keepalive();
     test_ipc_truncation_cursor_safety();
     test_state_and_multi_uid_ipc();
+    test_ipc_idle_keepalive_and_no_op0();
     test_hardening_guards();
     printf("ALL STAGE 5 TESTS PASSED\n");
     return 0;

@@ -348,22 +348,31 @@ class VireoClient
         $frame = pack('VvvVV', self::MAGIC, self::VERSION, $opcode, $len, $crc) . $body;
 
         if ($this->keepAlive) {
-            $this->open();
-            $fp = $this->fp;
-            try {
-                self::writeAll($fp, $frame);
-                $repHdr = self::readExact($fp, 16);
-                $hdr = unpack('Vmagic/vver/vop/Vlen/Vcrc', $repHdr);
-                if ($hdr['magic'] !== self::MAGIC || $hdr['ver'] !== self::VERSION) {
-                    throw new RuntimeException('Invalid VIPC response header');
+            for ($attempt = 0; $attempt < 2; $attempt++) {
+                $this->open();
+                $fp = $this->fp;
+                try {
+                    self::writeAll($fp, $frame);
+                    $repHdr = self::readExact($fp, 16);
+                    $hdr = unpack('Vmagic/vver/vop/Vlen/Vcrc', $repHdr);
+                    if ($hdr['magic'] !== self::MAGIC || $hdr['ver'] !== self::VERSION || $hdr['op'] !== $opcode) {
+                        throw new RuntimeException('Invalid VIPC response header');
+                    }
+                    $repBody = $hdr['len'] > 0 ? self::readExact($fp, $hdr['len']) : '';
+                    if ($hdr['len'] > 0 && ((crc32($repBody) & 0xFFFFFFFF) !== $hdr['crc'])) {
+                        throw new RuntimeException('VIPC response CRC32 mismatch');
+                    }
+                    break;
+                } catch (Throwable $e) {
+                    $this->close();
+                    $isStale = $e instanceof RuntimeException && (
+                        strpos($e->getMessage(), 'Unexpected EOF') !== false ||
+                        strpos($e->getMessage(), 'Failed to send') !== false
+                    );
+                    if (!$isStale || $attempt === 1) {
+                        throw $e;
+                    }
                 }
-                $repBody = $hdr['len'] > 0 ? self::readExact($fp, $hdr['len']) : '';
-                if ($hdr['len'] > 0 && ((crc32($repBody) & 0xFFFFFFFF) !== $hdr['crc'])) {
-                    throw new RuntimeException('VIPC response CRC32 mismatch');
-                }
-            } catch (Throwable $e) {
-                $this->close();
-                throw $e;
             }
         } else {
             $fp = @stream_socket_client('unix://' . $this->socketPath, $errno, $errstr, $this->timeout);
@@ -378,7 +387,7 @@ class VireoClient
                 self::writeAll($fp, $frame);
                 $repHdr = self::readExact($fp, 16);
                 $hdr = unpack('Vmagic/vver/vop/Vlen/Vcrc', $repHdr);
-                if ($hdr['magic'] !== self::MAGIC || $hdr['ver'] !== self::VERSION) {
+                if ($hdr['magic'] !== self::MAGIC || $hdr['ver'] !== self::VERSION || $hdr['op'] !== $opcode) {
                     throw new RuntimeException('Invalid VIPC response header');
                 }
                 $repBody = $hdr['len'] > 0 ? self::readExact($fp, $hdr['len']) : '';

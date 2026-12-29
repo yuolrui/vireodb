@@ -12,7 +12,7 @@ vireoctl serve /path/to/vireo_db /tmp/vireodb.sock
 
 ## 1. 帧格式（小端序 Little-Endian）
 
-服务端同时兼容**短连接**与**长连接复用（Keep-Alive）**：同一个 `AF_UNIX` 连接可连续发送多个请求帧，服务端仅在建连时执行一次 `SO_PEERCRED` 校验；客户端主动关闭（EOF）时服务端静默释放会话。服务端默认 2 秒收发超时，支持 `--max-clients <1..64>`（默认 `8`）限制并发会话数，并在收到停止信号时通过 `shutdown(fd, SHUT_RD)` 立即唤醒空闲长连接工作线程退出。C 客户端可使用 `vireo_ipc_connect` / `vireo_ipc_conn_{ping,insert,query_recent,stats,health,query,aggregate,sql,state_put,state_get,state_delete,state_list}` / `vireo_ipc_close`；Python/PHP 示例客户端均支持可选 `keep_alive` 模式、`insert()` 写入接口及追加式状态编辑接口 `state_*`。
+服务端同时兼容**短连接**与**长连接复用（Keep-Alive）**：同一个 `AF_UNIX` 连接可连续发送多个请求帧，服务端仅在建连时执行一次 `SO_PEERCRED` 校验；客户端主动关闭（EOF）时服务端静默释放会话。服务端单次收发超时 2 秒、请求间**空闲保活上限 60 秒**（新帧未收到任何字节时 `EAGAIN` 继续等待并轮询停机标记；空闲超时、半包超时或 I/O 异常直接静默关闭，**不会**回发无主 `opcode=0` 错误帧），支持 `--max-clients <1..64>`（默认 `8`）限制并发会话数，并在收到停止信号时通过 `shutdown(fd, SHUT_RD)` 立即唤醒空闲长连接工作线程退出。C/Python/PHP 客户端均校验响应帧 `opcode` 与请求一致，并在长连接遇旧连接断开时关闭失效句柄（干净 EOF/断管自动重连重试一次）。C 客户端可使用 `vireo_ipc_connect` / `vireo_ipc_conn_{ping,insert,query_recent,stats,health,query,aggregate,sql,state_put,state_get,state_delete,state_list}` / `vireo_ipc_close`；Python/PHP 示例客户端均支持可选 `keep_alive` 模式、`insert()` 写入接口及追加式状态编辑接口 `state_*`。
 
 | 偏移 | 类型 | 说明 |
 | --- | --- | --- |

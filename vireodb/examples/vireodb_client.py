@@ -4,6 +4,7 @@
 import socket
 import struct
 import sys
+import time
 import zlib
 
 VIPC_MAGIC = 0x43504956
@@ -284,29 +285,35 @@ class VireoClient:
         crc = zlib.crc32(body) & 0xFFFFFFFF if body else 0
         hdr = struct.pack("<IHHII", VIPC_MAGIC, VIPC_VERSION, opcode, len(body), crc)
         if self.keep_alive:
-            if self._sock is None:
-                self.connect()
-            s = self._sock
-            try:
-                s.sendall(hdr + body)
-                rep_hdr = _recv_exact(s, 16)
-                magic, ver, _op, rep_len, rep_crc = struct.unpack("<IHHII", rep_hdr)
-                if magic != VIPC_MAGIC or ver != VIPC_VERSION:
-                    raise ValueError("invalid VIPC response header")
-                rep_body = _recv_exact(s, rep_len) if rep_len > 0 else b""
-                if rep_len > 0 and (zlib.crc32(rep_body) & 0xFFFFFFFF) != rep_crc:
-                    raise ValueError("VIPC response CRC32 mismatch")
-            except Exception:
-                self.close()
-                raise
+            for attempt in range(2):
+                if self._sock is None:
+                    self.connect()
+                s = self._sock
+                try:
+                    s.sendall(hdr + body)
+                    rep_hdr = _recv_exact(s, 16)
+                    magic, ver, rep_op, rep_len, rep_crc = struct.unpack("<IHHII", rep_hdr)
+                    if magic != VIPC_MAGIC or ver != VIPC_VERSION or rep_op != opcode:
+                        raise ValueError("invalid VIPC response header")
+                    rep_body = _recv_exact(s, rep_len) if rep_len > 0 else b""
+                    if rep_len > 0 and (zlib.crc32(rep_body) & 0xFFFFFFFF) != rep_crc:
+                        raise ValueError("VIPC response CRC32 mismatch")
+                    break
+                except ConnectionError:
+                    self.close()
+                    if attempt == 1:
+                        raise
+                except Exception:
+                    self.close()
+                    raise
         else:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 s.settimeout(self.timeout)
                 s.connect(self.socket_path)
                 s.sendall(hdr + body)
                 rep_hdr = _recv_exact(s, 16)
-                magic, ver, _op, rep_len, rep_crc = struct.unpack("<IHHII", rep_hdr)
-                if magic != VIPC_MAGIC or ver != VIPC_VERSION:
+                magic, ver, rep_op, rep_len, rep_crc = struct.unpack("<IHHII", rep_hdr)
+                if magic != VIPC_MAGIC or ver != VIPC_VERSION or rep_op != opcode:
                     raise ValueError("invalid VIPC response header")
                 rep_body = _recv_exact(s, rep_len) if rep_len > 0 else b""
                 if rep_len > 0 and (zlib.crc32(rep_body) & 0xFFFFFFFF) != rep_crc:
@@ -554,5 +561,7 @@ if __name__ == "__main__":
         kclient.state_delete("cfg:owner")
         assert kclient.state_get("cfg:owner") is None
         assert len(kclient.state_list("cfg:", limit=10)) == 1
-        assert kclient.ping() == "0.3.0"
-    print(f"[PASS] Python VIPC client (short + keep-alive + query/agg + kv + state) verified against vireodb {ver}")
+        idle_sock = kclient._sock
+        time.sleep(2.6)
+        assert kclient.ping() == "0.3.0" and kclient._sock is idle_sock
+    print(f"[PASS] Python VIPC client (short + keep-alive + idle>2.5s + query/agg + kv + state) verified against vireodb {ver}")

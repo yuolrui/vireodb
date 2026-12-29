@@ -52,6 +52,7 @@ enum {
 #define IPC_MAX_SQL_PARAMS 128u
 
 #define IPC_MAX_CLIENTS_CAP 64u
+#define IPC_IDLE_TIMEOUT_MS 60000u
 
 struct vireo_ipc_server {
     vireo_db *db;
@@ -72,6 +73,7 @@ struct vireo_ipc_server {
 struct vireo_ipc_conn {
     int fd;
     uint32_t timeout_ms;
+    char socket_path[VIREO_MAX_PATH_LEN];
 };
 
 typedef struct ipc_conn_arg {
@@ -142,13 +144,51 @@ static int send_frame(int fd, uint16_t opcode, const void *body, uint32_t body_l
     return err;
 }
 
-static int recv_frame(int fd, uint32_t max_msg_bytes,
-                      uint16_t *out_opcode, uint8_t **out_body, uint32_t *out_len,
-                      int *out_clean_eof) {
+static int ipc_is_stopping(vireo_ipc_server *srv);
+
+static int read_header_with_idle(vireo_ipc_server *srv,
+                                 int fd,
+                                 uint8_t hdr[VIREO_IPC_HDR_LEN],
+                                 int *out_clean_eof) {
+    size_t got = 0;
+    uint64_t idle_start = vireo_os_now_mono_ms();
+    if (out_clean_eof) *out_clean_eof = 0;
+    while (got < VIREO_IPC_HDR_LEN) {
+        ssize_t n = recv(fd, hdr + got, VIREO_IPC_HDR_LEN - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (got == 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (ipc_is_stopping(srv)) {
+                    if (out_clean_eof) *out_clean_eof = 1;
+                    return VIREO_ERR_IO;
+                }
+                if (vireo_os_now_mono_ms() - idle_start >= IPC_IDLE_TIMEOUT_MS) {
+                    if (out_clean_eof) *out_clean_eof = 1;
+                    return VIREO_ERR_IO;
+                }
+                continue;
+            }
+            return VIREO_ERR_IO;
+        }
+        if (n == 0) {
+            if (got == 0 && out_clean_eof) *out_clean_eof = 1;
+            return VIREO_ERR_IO;
+        }
+        got += (size_t)n;
+    }
+    return VIREO_OK;
+}
+
+static int recv_frame_ex(vireo_ipc_server *idle_srv,
+                         int fd, uint32_t max_msg_bytes,
+                         uint16_t *out_opcode, uint8_t **out_body, uint32_t *out_len,
+                         int *out_clean_eof) {
     uint8_t hdr[VIREO_IPC_HDR_LEN];
     int eof = 0;
     if (out_clean_eof) *out_clean_eof = 0;
-    int err = read_exact(fd, hdr, sizeof(hdr), &eof);
+    int err = idle_srv
+        ? read_header_with_idle(idle_srv, fd, hdr, &eof)
+        : read_exact(fd, hdr, sizeof(hdr), &eof);
     if (err != VIREO_OK) {
         if (eof && out_clean_eof) *out_clean_eof = 1;
         return err;
@@ -178,6 +218,12 @@ static int recv_frame(int fd, uint32_t max_msg_bytes,
     *out_body = body;
     *out_len = len;
     return VIREO_OK;
+}
+
+static int recv_frame(int fd, uint32_t max_msg_bytes,
+                      uint16_t *out_opcode, uint8_t **out_body, uint32_t *out_len,
+                      int *out_clean_eof) {
+    return recv_frame_ex(NULL, fd, max_msg_bytes, out_opcode, out_body, out_len, out_clean_eof);
 }
 
 static int put_str(uint8_t **p, uint8_t *end, const char *s) {
@@ -803,9 +849,10 @@ static int handle_client_frame(vireo_ipc_server *srv, int cfd) {
     uint8_t *body = NULL;
     uint32_t body_len = 0;
     int clean_eof = 0;
-    int err = recv_frame(cfd, srv->cfg.max_msg_bytes, &op, &body, &body_len, &clean_eof);
+    int err = recv_frame_ex(srv, cfd, srv->cfg.max_msg_bytes, &op, &body, &body_len, &clean_eof);
     if (err != VIREO_OK) {
-        if (!clean_eof && !ipc_is_stopping(srv)) {
+        /* Never emit an unsolicited opcode=0 frame on idle timeout or I/O failure. */
+        if (err != VIREO_ERR_IO && !clean_eof && !ipc_is_stopping(srv)) {
             (void)send_status_reply(cfd, op, err, NULL, 0);
         }
         return -1;
@@ -1649,9 +1696,11 @@ static int fd_rpc(int fd,
                   uint32_t req_len,
                   int *out_status,
                   uint8_t **out_extra,
-                  uint32_t *out_extra_len) {
+                  uint32_t *out_extra_len,
+                  int *out_clean_eof) {
     if (out_extra) *out_extra = NULL;
     if (out_extra_len) *out_extra_len = 0;
+    if (out_clean_eof) *out_clean_eof = 0;
 
     int err = send_frame(fd, op, req_body, req_len);
     if (err != VIREO_OK) return err;
@@ -1659,9 +1708,13 @@ static int fd_rpc(int fd,
     uint16_t rep_op = 0;
     uint8_t *rep = NULL;
     uint32_t rep_len = 0;
-    err = recv_frame(fd, VIREO_IPC_MAX_MSG_LEN, &rep_op, &rep, &rep_len, NULL);
-    if (err != VIREO_OK) return err;
-    if (rep_len < 4u || !rep) {
+    int eof = 0;
+    err = recv_frame(fd, VIREO_IPC_MAX_MSG_LEN, &rep_op, &rep, &rep_len, &eof);
+    if (err != VIREO_OK) {
+        if (out_clean_eof) *out_clean_eof = eof;
+        return err;
+    }
+    if (rep_op != op || rep_len < 4u || !rep) {
         free(rep);
         return VIREO_ERR_CORRUPT;
     }
@@ -1723,7 +1776,7 @@ static int client_rpc(const char *socket_path,
     int fd = -1;
     int err = dial_uds(socket_path, 2000u, &fd);
     if (err != VIREO_OK) return err;
-    err = fd_rpc(fd, op, req_body, req_len, out_status, out_extra, out_extra_len);
+    err = fd_rpc(fd, op, req_body, req_len, out_status, out_extra, out_extra_len, NULL);
     close(fd);
     return err;
 }
@@ -1737,8 +1790,32 @@ static int conn_or_path_rpc(vireo_ipc_conn *conn,
                             uint8_t **out_extra,
                             uint32_t *out_extra_len) {
     if (conn) {
-        if (conn->fd < 0) return VIREO_ERR_BAD_STATE;
-        return fd_rpc(conn->fd, op, req_body, req_len, out_status, out_extra, out_extra_len);
+        if (conn->fd < 0) {
+            if (conn->socket_path[0] == '\0') return VIREO_ERR_BAD_STATE;
+            int nfd = -1;
+            int derr = dial_uds(conn->socket_path, conn->timeout_ms, &nfd);
+            if (derr != VIREO_OK) return derr;
+            conn->fd = nfd;
+        }
+        int eof = 0;
+        int err = fd_rpc(conn->fd, op, req_body, req_len, out_status, out_extra, out_extra_len, &eof);
+        if (err != VIREO_OK) {
+            close(conn->fd);
+            conn->fd = -1;
+            /* If the server cleanly closed an idle connection before replying, reconnect once. */
+            if (err == VIREO_ERR_IO && eof && conn->socket_path[0] != '\0') {
+                int nfd = -1;
+                if (dial_uds(conn->socket_path, conn->timeout_ms, &nfd) == VIREO_OK) {
+                    conn->fd = nfd;
+                    err = fd_rpc(conn->fd, op, req_body, req_len, out_status, out_extra, out_extra_len, NULL);
+                    if (err != VIREO_OK) {
+                        close(conn->fd);
+                        conn->fd = -1;
+                    }
+                }
+            }
+        }
+        return err;
     }
     return client_rpc(socket_path, op, req_body, req_len, out_status, out_extra, out_extra_len);
 }
@@ -1756,6 +1833,7 @@ int vireo_ipc_connect(const char *socket_path, uint32_t timeout_ms, vireo_ipc_co
     }
     c->fd = fd;
     c->timeout_ms = timeout_ms ? timeout_ms : 2000u;
+    snprintf(c->socket_path, sizeof(c->socket_path), "%s", socket_path);
     *out_conn = c;
     return VIREO_OK;
 }
