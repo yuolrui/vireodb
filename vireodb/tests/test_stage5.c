@@ -1901,6 +1901,138 @@ static void test_ipc_idle_keepalive_and_no_op0(void) {
     printf("[PASS] IPC idle keep-alive (>2.5s) + partial-header silent close (no op=0 frame)\n");
 }
 
+static void test_state_retention_and_compact(void) {
+    /* Part 1: Non-hash-chain DB — _vireo_state exempt from retention_sec, compact reclaims old partitions. */
+    const char *dir1 = "/tmp/vireo_test_state_compact_plain";
+    rm_tree(dir1);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE;
+    cfg.retention_sec = 1u;
+    cfg.clock_rollback_margin_sec = 0u;
+    vireo_db *db = NULL;
+    assert(vireo_open(dir1, &cfg, &db) == VIREO_OK);
+
+    /* Write an audit record and a _vireo_state record backdated 1h (well past retention_sec=1s + default 300s margin). */
+    int64_t old_ts = ((int64_t)time(NULL) - 3600LL) * 1000LL;
+    vireo_record_t audit;
+    memset(&audit, 0, sizeof(audit));
+    audit.ts_ms = old_ts;
+    audit.category = "audit";
+    audit.level = VIREO_LOG_INFO;
+    audit.event_type = 1u;
+    audit.device_id = "dev1";
+    audit.action = "TEST";
+    audit.message = "old audit row";
+    assert(vireo_insert_ex(db, &audit, NULL) == VIREO_OK);
+
+    vireo_record_t old_st;
+    memset(&old_st, 0, sizeof(old_st));
+    old_st.ts_ms = old_ts;
+    old_st.category = VIREO_STATE_CATEGORY;
+    old_st.level = VIREO_LOG_INFO;
+    old_st.event_type = 1u;
+    old_st.device_id = "cfg.keep";
+    old_st.action = "PUT";
+    old_st.message = "v1";
+    assert(vireo_insert_ex(db, &old_st, NULL) == VIREO_OK);
+    old_st.device_id = "cfg.drop";
+    old_st.message = "temp";
+    assert(vireo_insert_ex(db, &old_st, NULL) == VIREO_OK);
+
+    assert(vireo_flush(db, 1) == VIREO_OK);
+    assert(vireo_rotate(db, "audit") == VIREO_OK);
+    assert(vireo_rotate(db, VIREO_STATE_CATEGORY) == VIREO_OK);
+    assert(vireo_run_maintenance(db) == VIREO_OK);
+
+    /* Expired audit partition must be gone; _vireo_state keys must survive retention. */
+    vireo_query_t aq;
+    memset(&aq, 0, sizeof(aq));
+    aq.category = "audit";
+    aq.include_archived = 1;
+    vireo_cursor *acur = NULL;
+    assert(vireo_cursor_open(db, &aq, &acur) == VIREO_OK);
+    int has_audit = 0;
+    vireo_record_t arow;
+    memset(&arow, 0, sizeof(arow));
+    assert(vireo_cursor_next(acur, &arow, &has_audit) == VIREO_OK);
+    assert(has_audit == 0);
+    assert(vireo_cursor_close(acur) == VIREO_OK);
+
+    vireo_state_entry_t ent;
+    assert(vireo_state_get(db, "cfg.keep", &ent) == VIREO_OK);
+    assert(strcmp(ent.value, "v1") == 0);
+    (void)vireo_state_free_entry(&ent);
+
+    /* Mutate + tombstone across another rotation, then compact. */
+    assert(vireo_state_put(db, "cfg.keep", "v2", NULL) == VIREO_OK);
+    assert(vireo_state_put(db, "cfg.extra", "ok", NULL) == VIREO_OK);
+    assert(vireo_state_delete(db, "cfg.drop", NULL) == VIREO_OK);
+    assert(vireo_rotate(db, VIREO_STATE_CATEGORY) == VIREO_OK);
+    assert(vireo_state_put(db, "cfg.keep", "v3", NULL) == VIREO_OK);
+
+    uint64_t kept = 0, reclaimed = 0;
+    assert(vireo_state_compact(db, &kept, &reclaimed) == VIREO_OK);
+    assert(kept == 2u);
+    assert(reclaimed >= 2u);
+
+    assert(vireo_state_get(db, "cfg.keep", &ent) == VIREO_OK);
+    assert(strcmp(ent.value, "v3") == 0);
+    (void)vireo_state_free_entry(&ent);
+    assert(vireo_state_get(db, "cfg.extra", &ent) == VIREO_OK);
+    assert(strcmp(ent.value, "ok") == 0);
+    (void)vireo_state_free_entry(&ent);
+    assert(vireo_state_get(db, "cfg.drop", &ent) == VIREO_ERR_NOT_FOUND);
+
+    uint64_t checked = 0, bad = 0;
+    assert(vireo_verify_integrity(db, 0, &checked, &bad) == VIREO_OK);
+    assert(bad == 0u);
+
+    /* Compacting when all keys are deleted should yield kept == 0 and reclaim old partitions. */
+    assert(vireo_state_delete(db, "cfg.keep", NULL) == VIREO_OK);
+    assert(vireo_state_delete(db, "cfg.extra", NULL) == VIREO_OK);
+    kept = 99; reclaimed = 0;
+    assert(vireo_state_compact(db, &kept, &reclaimed) == VIREO_OK);
+    assert(kept == 0u);
+    assert(reclaimed >= 1u);
+    assert(vireo_state_get(db, "cfg.keep", &ent) == VIREO_ERR_NOT_FOUND);
+    assert(vireo_close(db) == VIREO_OK);
+    rm_tree(dir1);
+
+    /* Part 2: Hash-chained DB — compact must preserve old partitions so hash chain stays intact. */
+    const char *dir2 = "/tmp/vireo_test_state_compact_chain";
+    rm_tree(dir2);
+
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE | VIREO_OPEN_HASH_CHAIN;
+    db = NULL;
+    assert(vireo_open(dir2, &cfg, &db) == VIREO_OK);
+    assert(vireo_state_put(db, "chain.k", "a", NULL) == VIREO_OK);
+    assert(vireo_state_put(db, "chain.k", "b", NULL) == VIREO_OK);
+    assert(vireo_state_put(db, "chain.del", "x", NULL) == VIREO_OK);
+    assert(vireo_state_delete(db, "chain.del", NULL) == VIREO_OK);
+    assert(vireo_insert_ex(db, &audit, NULL) == VIREO_OK);
+    assert(vireo_rotate(db, VIREO_STATE_CATEGORY) == VIREO_OK);
+
+    kept = 0; reclaimed = 99;
+    assert(vireo_state_compact(db, &kept, &reclaimed) == VIREO_OK);
+    assert(kept == 1u);
+    assert(reclaimed == 0u);
+    assert(vireo_state_get(db, "chain.k", &ent) == VIREO_OK);
+    assert(strcmp(ent.value, "b") == 0);
+    (void)vireo_state_free_entry(&ent);
+    assert(vireo_state_get(db, "chain.del", &ent) == VIREO_ERR_NOT_FOUND);
+
+    checked = 0; bad = 0;
+    assert(vireo_verify_integrity(db, 0, &checked, &bad) == VIREO_OK);
+    assert(bad == 0u);
+    assert(vireo_close(db) == VIREO_OK);
+    rm_tree(dir2);
+
+    printf("[PASS] _vireo_state retention exemption + vireo_state_compact (plain & hash-chain)\n");
+}
+
 int main(void) {
     test_version_and_errors();
     test_vireo_guard_aead();
@@ -1917,6 +2049,7 @@ int main(void) {
     test_ipc_truncation_cursor_safety();
     test_state_and_multi_uid_ipc();
     test_ipc_idle_keepalive_and_no_op0();
+    test_state_retention_and_compact();
     test_hardening_guards();
     printf("ALL STAGE 5 TESTS PASSED\n");
     return 0;

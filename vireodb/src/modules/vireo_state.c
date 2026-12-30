@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "vireodb.h"
+#include "vireo_db.h"
 #include "vireo_os.h"
 #include "vireo_record.h"
 
@@ -173,10 +173,14 @@ int vireo_state_get(vireo_db *db, const char *key, vireo_state_entry_t *out) {
     return err;
 }
 
-int vireo_state_list(vireo_db *db, const char *prefix, uint32_t limit, vireo_state_list_t *out) {
+static int state_list_impl(vireo_db *db,
+                           const char *prefix,
+                           uint32_t limit,
+                           int unbounded,
+                           vireo_state_list_t *out) {
     if (!db || !out) return VIREO_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
-    if (limit == 0) limit = STATE_DEFAULT_LIST_LIMIT;
+    if (!unbounded && limit == 0) limit = STATE_DEFAULT_LIST_LIMIT;
     size_t prefix_len = prefix ? strlen(prefix) : 0u;
     if (prefix_len > VIREO_STATE_MAX_KEY_LEN) return VIREO_ERR_TOO_LARGE;
 
@@ -197,7 +201,7 @@ int vireo_state_list(vireo_db *db, const char *prefix, uint32_t limit, vireo_sta
     memset(&seen, 0, sizeof(seen));
     size_t cap = 0;
 
-    while (out->count < (size_t)limit) {
+    while (unbounded || out->count < (size_t)limit) {
         vireo_record_t rec;
         memset(&rec, 0, sizeof(rec));
         int has_row = 0;
@@ -263,6 +267,96 @@ int vireo_state_list(vireo_db *db, const char *prefix, uint32_t limit, vireo_sta
         (void)vireo_state_free_list(out);
     }
     return err;
+}
+
+int vireo_state_list(vireo_db *db, const char *prefix, uint32_t limit, vireo_state_list_t *out) {
+    return state_list_impl(db, prefix, limit, 0, out);
+}
+
+int vireo_state_compact(vireo_db *db, uint64_t *out_kept, uint64_t *out_reclaimed_parts) {
+    if (!db) return VIREO_ERR_INVALID_ARG;
+    if (out_kept) *out_kept = 0;
+    if (out_reclaimed_parts) *out_reclaimed_parts = 0;
+    if (db->read_only) return VIREO_ERR_READ_ONLY;
+
+    int err = vireo_flush(db, 1);
+    if (err != VIREO_OK) return err;
+
+    /* Collect existing _vireo_state partition IDs before sealing/checkpointing. */
+    uint64_t *old_ids = NULL;
+    size_t old_n = 0;
+    pthread_rwlock_rdlock(&db->meta_rwlock);
+    if (db->part_count > 0) {
+        old_ids = (uint64_t *)calloc(db->part_count, sizeof(uint64_t));
+        if (!old_ids) {
+            pthread_rwlock_unlock(&db->meta_rwlock);
+            return VIREO_ERR_NO_MEMORY;
+        }
+        for (size_t i = 0; i < db->part_count; i++) {
+            vireo_part_slot_t *s = db->parts[i];
+            if (!s || s->deleted_in_mem || s->meta.state == VIREO_PART_DELETED) continue;
+            if (strcmp(s->meta.category, VIREO_STATE_CATEGORY) == 0 &&
+                (s->meta.state == VIREO_PART_ACTIVE ||
+                 s->meta.state == VIREO_PART_SEALED ||
+                 s->meta.state == VIREO_PART_ARCHIVED)) {
+                old_ids[old_n++] = s->meta.id;
+            }
+        }
+    }
+    int has_chain = db->hash_chain_enabled;
+    pthread_rwlock_unlock(&db->meta_rwlock);
+
+    if (old_n == 0) {
+        free(old_ids);
+        return VIREO_OK;
+    }
+
+    vireo_state_list_t live;
+    err = state_list_impl(db, NULL, 0, 1, &live);
+    if (err != VIREO_OK) {
+        free(old_ids);
+        return err;
+    }
+
+    err = vireo_rotate(db, VIREO_STATE_CATEGORY);
+    if (err != VIREO_OK) {
+        (void)vireo_state_free_list(&live);
+        free(old_ids);
+        return err;
+    }
+
+    /* Durably re-append all live entries into a fresh _vireo_state partition. */
+    for (size_t i = live.count; i > 0; i--) {
+        const vireo_state_entry_t *e = &live.entries[i - 1u];
+        err = vireo_state_put(db, e->key, e->value, NULL);
+        if (err != VIREO_OK) {
+            (void)vireo_state_free_list(&live);
+            free(old_ids);
+            return err;
+        }
+    }
+    err = vireo_flush(db, 1);
+    if (err != VIREO_OK) {
+        (void)vireo_state_free_list(&live);
+        free(old_ids);
+        return err;
+    }
+
+    uint64_t kept = (uint64_t)live.count;
+    (void)vireo_state_free_list(&live);
+
+    uint64_t reclaimed = 0;
+    if (!has_chain) {
+        for (size_t i = 0; i < old_n; i++) {
+            if (vireo_delete_partition(db, old_ids[i]) == VIREO_OK) {
+                reclaimed++;
+            }
+        }
+    }
+    free(old_ids);
+    if (out_kept) *out_kept = kept;
+    if (out_reclaimed_parts) *out_reclaimed_parts = reclaimed;
+    return VIREO_OK;
 }
 
 int vireo_state_free_entry(vireo_state_entry_t *entry) {

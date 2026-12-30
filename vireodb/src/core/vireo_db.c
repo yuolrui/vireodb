@@ -1785,10 +1785,11 @@ int vireo_internal_run_maintenance(vireo_db *db) {
             del_ids[del_n++] = s->meta.id;
             continue;
         }
+        int is_state = (strcmp(s->meta.category, VIREO_STATE_CATEGORY) == 0);
         int64_t ref_ts = s->meta.max_ts_ms > 0 ? s->meta.max_ts_ms : s->meta.sealed_ts_ms;
         if (ref_ts <= 0 || now_utc <= ref_ts) continue;
         uint64_t age_ms = (uint64_t)now_utc - (uint64_t)ref_ts;
-        if (s->meta.state == VIREO_PART_ARCHIVED && db->cfg.archive_retention_sec > 0) {
+        if (s->meta.state == VIREO_PART_ARCHIVED && db->cfg.archive_retention_sec > 0 && !is_state) {
             uint64_t base_ms = (db->cfg.archive_retention_sec > UINT64_MAX / 1000u)
                              ? UINT64_MAX : (db->cfg.archive_retention_sec * 1000u);
             uint64_t exp_ms = (base_ms > UINT64_MAX - margin_ms) ? UINT64_MAX : (base_ms + margin_ms);
@@ -1796,7 +1797,7 @@ int vireo_internal_run_maintenance(vireo_db *db) {
                 del_ids[del_n++] = s->meta.id;
             }
         } else if (s->meta.state == VIREO_PART_SEALED) {
-            if (db->cfg.retention_sec > 0) {
+            if (db->cfg.retention_sec > 0 && !is_state) {
                 uint64_t base_ms = (db->cfg.retention_sec > UINT64_MAX / 1000u)
                                  ? UINT64_MAX : (db->cfg.retention_sec * 1000u);
                 uint64_t exp_ms = (base_ms > UINT64_MAX - margin_ms) ? UINT64_MAX : (base_ms + margin_ms);

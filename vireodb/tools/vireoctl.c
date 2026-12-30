@@ -167,6 +167,7 @@ static void print_usage(const char *prog) {
         "  state-get <db_dir> <key>\n"
         "  state-del <db_dir> <key>\n"
         "  state-list <db_dir> [prefix] [limit]\n"
+        "  state-compact <db_dir>\n"
         "  serve <db_dir> <socket_path>\n"
         "  ping <socket_path>\n"
         "  ipc-stats <socket_path>\n"
@@ -912,6 +913,19 @@ int main(int argc, char **argv) {
             printf(",\"seq\":%llu,\"ts_ms\":%lld}\n", (unsigned long long)e->seq, (long long)e->ts_ms);
         }
         (void)vireo_state_free_list(&list);
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "state-compact") == 0 && npos >= 2) {
+        vireo_db *db = NULL;
+        if (open_db(pos[1], 0u, &opts, &db) != VIREO_OK) goto out;
+        uint64_t kept = 0, reclaimed = 0;
+        int err = vireo_state_compact(db, &kept, &reclaimed);
+        vireo_close(db);
+        if (err != VIREO_OK) { fprintf(stderr, "error: vireo_state_compact: %s\n", vireo_strerror(err)); goto out; }
+        printf("{\"kept\":%llu,\"reclaimed_partitions\":%llu}\n",
+               (unsigned long long)kept, (unsigned long long)reclaimed);
         rc = 0;
         goto out;
     }

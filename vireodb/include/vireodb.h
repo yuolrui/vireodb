@@ -784,6 +784,13 @@ int vireo_state_delete(vireo_db *db, const char *key, uint64_t *out_seq);
  */
 int vireo_state_list(vireo_db *db, const char *prefix, uint32_t limit, vireo_state_list_t *out);
 
+/**
+ * Compact "_vireo_state" by sealing existing state partitions, durably writing
+ * a fresh checkpoint of all live entries, and (when hash chain is disabled)
+ * deleting superseded state partitions to reclaim space.
+ */
+int vireo_state_compact(vireo_db *db, uint64_t *out_kept, uint64_t *out_reclaimed_parts);
+
 /** Release resources allocated by vireo_state_get() or vireo_ipc_*_state_get(). */
 int vireo_state_free_entry(vireo_state_entry_t *entry);
 
