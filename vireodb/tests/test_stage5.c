@@ -2033,6 +2033,122 @@ static void test_state_retention_and_compact(void) {
     printf("[PASS] _vireo_state retention exemption + vireo_state_compact (plain & hash-chain)\n");
 }
 
+typedef struct state_race_ctx {
+    vireo_db *db;
+    int id;
+    int iters;
+} state_race_ctx_t;
+
+static void *state_race_writer(void *arg) {
+    state_race_ctx_t *ctx = (state_race_ctx_t *)arg;
+    char key[32], val[32];
+    snprintf(key, sizeof(key), "race.k%d", ctx->id);
+    for (int i = 1; i <= ctx->iters; i++) {
+        snprintf(val, sizeof(val), "v%d", i);
+        assert(vireo_state_put(ctx->db, key, val, NULL) == VIREO_OK);
+    }
+    return NULL;
+}
+
+static void *state_race_compactor(void *arg) {
+    state_race_ctx_t *ctx = (state_race_ctx_t *)arg;
+    for (int i = 0; i < ctx->iters; i++) {
+        uint64_t kept = 0, reclaimed = 0;
+        assert(vireo_state_compact(ctx->db, &kept, &reclaimed) == VIREO_OK);
+    }
+    return NULL;
+}
+
+static void test_state_cas_and_online_compact(void) {
+    const char *dir = "/tmp/vireo_test_state_cas_online";
+    char sock[104];
+    snprintf(sock, sizeof(sock), "/tmp/vireo_test_state_cas_online.sock");
+    rm_tree(dir);
+    unlink(sock);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE;
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+
+    /* 1. Direct C CAS semantics: create-only, stale reject, match update, tombstone reset. */
+    uint64_t s1 = 0, s2 = 0, s3 = 0;
+    assert(vireo_state_put_if_seq(db, "cas.k", "init", 999u, &s1) == VIREO_ERR_BAD_STATE);
+    assert(vireo_state_put_if_seq(db, "cas.k", "v1", 0u, &s1) == VIREO_OK && s1 > 0u);
+    assert(vireo_state_put_if_seq(db, "cas.k", "dup", 0u, &s2) == VIREO_ERR_BAD_STATE);
+    assert(vireo_state_put_if_seq(db, "cas.k", "v2", s1, &s2) == VIREO_OK && s2 > s1);
+    assert(vireo_state_put_if_seq(db, "cas.k", "stale", s1, &s3) == VIREO_ERR_BAD_STATE);
+    assert(vireo_state_delete(db, "cas.k", &s3) == VIREO_OK && s3 > s2);
+    assert(vireo_state_put_if_seq(db, "cas.k", "after_del", s2, &s3) == VIREO_ERR_BAD_STATE);
+    assert(vireo_state_put_if_seq(db, "cas.k", "reborn", 0u, &s3) == VIREO_OK && s3 > s2);
+
+    /* 2. Concurrent state_put + state_compact must lose zero final updates. */
+    pthread_t wt[3], ct;
+    state_race_ctx_t wctx[3] = {
+        { db, 0, 20 },
+        { db, 1, 20 },
+        { db, 2, 20 }
+    };
+    state_race_ctx_t cctx = { db, 0, 6 };
+    for (int i = 0; i < 3; i++) assert(pthread_create(&wt[i], NULL, state_race_writer, &wctx[i]) == 0);
+    assert(pthread_create(&ct, NULL, state_race_compactor, &cctx) == 0);
+    for (int i = 0; i < 3; i++) pthread_join(wt[i], NULL);
+    pthread_join(ct, NULL);
+    for (int i = 0; i < 3; i++) {
+        char key[32];
+        snprintf(key, sizeof(key), "race.k%d", i);
+        vireo_state_entry_t ent;
+        assert(vireo_state_get(db, key, &ent) == VIREO_OK);
+        assert(strcmp(ent.value, "v20") == 0);
+        (void)vireo_state_free_entry(&ent);
+    }
+
+    /* 3. Online AF_UNIX IPC CAS + state-compact (both short and keep-alive conn_* APIs). */
+    vireo_ipc_config_t icfg;
+    memset(&icfg, 0, sizeof(icfg));
+    icfg.socket_mode = 0600u;
+    icfg.max_clients = 4u;
+    icfg.max_msg_bytes = 65536u;
+    icfg.restrict_uid = 1;
+    icfg.allowed_uid = (uint32_t)geteuid();
+    vireo_ipc_server *srv = NULL;
+    assert(vireo_ipc_server_start(db, sock, &icfg, &srv) == VIREO_OK);
+
+    uint64_t ipc_s1 = 0, ipc_s2 = 0;
+    assert(vireo_ipc_client_state_cas_put(sock, "ipc.cas", "one", 0u, &ipc_s1) == VIREO_OK && ipc_s1 > 0u);
+    assert(vireo_ipc_client_state_cas_put(sock, "ipc.cas", "bad", 0u, &ipc_s2) == VIREO_ERR_BAD_STATE);
+
+    vireo_ipc_conn *conn = NULL;
+    assert(vireo_ipc_connect(sock, 2000u, &conn) == VIREO_OK);
+    assert(vireo_ipc_conn_state_cas_put(conn, "ipc.cas", "two", ipc_s1, &ipc_s2) == VIREO_OK && ipc_s2 > ipc_s1);
+    assert(vireo_ipc_conn_state_cas_put(conn, "ipc.cas", "stale", ipc_s1, NULL) == VIREO_ERR_BAD_STATE);
+
+    uint64_t kept = 0, reclaimed = 0;
+    assert(vireo_ipc_conn_state_compact(conn, &kept, &reclaimed) == VIREO_OK);
+    assert(kept == 5u); /* cas.k + race.k0..2 + ipc.cas */
+    assert(reclaimed >= 1u);
+
+    vireo_state_entry_t ent;
+    assert(vireo_ipc_conn_state_get(conn, "ipc.cas", &ent) == VIREO_OK);
+    assert(strcmp(ent.value, "two") == 0);
+    (void)vireo_state_free_entry(&ent);
+    assert(vireo_ipc_close(conn) == VIREO_OK);
+
+    uint64_t kept2 = 0, reclaimed2 = 0;
+    assert(vireo_ipc_client_state_compact(sock, &kept2, &reclaimed2) == VIREO_OK);
+    assert(kept2 == 5u && reclaimed2 >= 1u);
+
+    assert(vireo_ipc_server_stop(srv) == VIREO_OK);
+    uint64_t checked = 0, bad = 0;
+    assert(vireo_verify_integrity(db, 0, &checked, &bad) == VIREO_OK);
+    assert(bad == 0u);
+    assert(vireo_close(db) == VIREO_OK);
+    unlink(sock);
+    rm_tree(dir);
+    printf("[PASS] state CAS (create/match/conflict/tombstone) + concurrent compact race + online IPC compact\n");
+}
+
 int main(void) {
     test_version_and_errors();
     test_vireo_guard_aead();
@@ -2050,6 +2166,7 @@ int main(void) {
     test_state_and_multi_uid_ipc();
     test_ipc_idle_keepalive_and_no_op0();
     test_state_retention_and_compact();
+    test_state_cas_and_online_compact();
     test_hardening_guards();
     printf("ALL STAGE 5 TESTS PASSED\n");
     return 0;

@@ -32,6 +32,8 @@ class VireoClient
     private const OP_STATE_GET = 11;
     private const OP_STATE_DEL = 12;
     private const OP_STATE_LIST = 13;
+    private const OP_STATE_COMPACT = 14;
+    private const OP_STATE_CAS_PUT = 15;
 
     private const ER_FLAG_HAS_KV = 1;
 
@@ -298,6 +300,30 @@ class VireoClient
             $out[] = ['key' => $k ?? '', 'value' => $v ?? '', 'seq' => $hdr['seq'], 'ts_ms' => $hdr['ts_ms']];
         }
         return $out;
+    }
+
+    /** Optimistic CAS update. Returns new seq, or null on version conflict (-17). */
+    public function stateCasPut(string $key, string $value, int $expectedSeq): ?int
+    {
+        $body = pack('P', $expectedSeq) . self::packStr($key) . self::packStr($value);
+        [$status, $extra] = $this->rpc(self::OP_STATE_CAS_PUT, $body);
+        if ($status === -17) { // VIREO_ERR_BAD_STATE
+            return null;
+        }
+        if ($status !== 0) {
+            throw new RuntimeException("VireoDB stateCasPut error: {$status}");
+        }
+        return unpack('Pseq', $extra, 0)['seq'];
+    }
+
+    public function stateCompact(): array
+    {
+        [$status, $extra] = $this->rpc(self::OP_STATE_COMPACT, '');
+        if ($status !== 0) {
+            throw new RuntimeException("VireoDB stateCompact error: {$status}");
+        }
+        $r = unpack('Pkept/Preclaimed', $extra, 0);
+        return ['kept' => $r['kept'], 'reclaimed_partitions' => $r['reclaimed']];
     }
 
     private static function packQuery(array $f, bool $includeKv): string

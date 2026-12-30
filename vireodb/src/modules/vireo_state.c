@@ -92,12 +92,7 @@ static int validate_key(const char *key) {
     return VIREO_OK;
 }
 
-int vireo_state_put(vireo_db *db, const char *key, const char *value, uint64_t *out_seq) {
-    if (!db || !value) return VIREO_ERR_INVALID_ARG;
-    int err = validate_key(key);
-    if (err != VIREO_OK) return err;
-    if (strlen(value) > VIREO_STATE_MAX_VAL_LEN) return VIREO_ERR_TOO_LARGE;
-
+static int state_put_unlocked(vireo_db *db, const char *key, const char *value, uint64_t *out_seq) {
     vireo_record_t rec;
     memset(&rec, 0, sizeof(rec));
     rec.ts_ms = vireo_os_now_utc_ms();
@@ -108,6 +103,55 @@ int vireo_state_put(vireo_db *db, const char *key, const char *value, uint64_t *
     rec.action = STATE_ACTION_PUT;
     rec.message = value;
     return vireo_insert_ex(db, &rec, out_seq);
+}
+
+int vireo_state_put(vireo_db *db, const char *key, const char *value, uint64_t *out_seq) {
+    if (!db || !value) return VIREO_ERR_INVALID_ARG;
+    int err = validate_key(key);
+    if (err != VIREO_OK) return err;
+    if (strlen(value) > VIREO_STATE_MAX_VAL_LEN) return VIREO_ERR_TOO_LARGE;
+
+    pthread_mutex_lock(&db->state_mu);
+    err = state_put_unlocked(db, key, value, out_seq);
+    pthread_mutex_unlock(&db->state_mu);
+    return err;
+}
+
+int vireo_state_put_if_seq(vireo_db *db,
+                           const char *key,
+                           const char *value,
+                           uint64_t expected_seq,
+                           uint64_t *out_seq) {
+    if (!db || !value) return VIREO_ERR_INVALID_ARG;
+    int err = validate_key(key);
+    if (err != VIREO_OK) return err;
+    if (strlen(value) > VIREO_STATE_MAX_VAL_LEN) return VIREO_ERR_TOO_LARGE;
+    if (db->read_only) return VIREO_ERR_READ_ONLY;
+
+    pthread_mutex_lock(&db->state_mu);
+    vireo_state_entry_t cur;
+    memset(&cur, 0, sizeof(cur));
+    err = vireo_state_get(db, key, &cur);
+    if (err == VIREO_ERR_NOT_FOUND) {
+        if (expected_seq != 0u) {
+            pthread_mutex_unlock(&db->state_mu);
+            return VIREO_ERR_BAD_STATE;
+        }
+    } else if (err == VIREO_OK) {
+        uint64_t cur_seq = cur.seq;
+        (void)vireo_state_free_entry(&cur);
+        if (expected_seq == 0u || cur_seq != expected_seq) {
+            pthread_mutex_unlock(&db->state_mu);
+            return VIREO_ERR_BAD_STATE;
+        }
+    } else {
+        pthread_mutex_unlock(&db->state_mu);
+        return err;
+    }
+
+    err = state_put_unlocked(db, key, value, out_seq);
+    pthread_mutex_unlock(&db->state_mu);
+    return err;
 }
 
 int vireo_state_delete(vireo_db *db, const char *key, uint64_t *out_seq) {
@@ -124,7 +168,11 @@ int vireo_state_delete(vireo_db *db, const char *key, uint64_t *out_seq) {
     rec.device_id = key;
     rec.action = STATE_ACTION_DEL;
     rec.message = "";
-    return vireo_insert_ex(db, &rec, out_seq);
+
+    pthread_mutex_lock(&db->state_mu);
+    err = vireo_insert_ex(db, &rec, out_seq);
+    pthread_mutex_unlock(&db->state_mu);
+    return err;
 }
 
 int vireo_state_get(vireo_db *db, const char *key, vireo_state_entry_t *out) {
@@ -279,8 +327,12 @@ int vireo_state_compact(vireo_db *db, uint64_t *out_kept, uint64_t *out_reclaime
     if (out_reclaimed_parts) *out_reclaimed_parts = 0;
     if (db->read_only) return VIREO_ERR_READ_ONLY;
 
+    pthread_mutex_lock(&db->state_mu);
     int err = vireo_flush(db, 1);
-    if (err != VIREO_OK) return err;
+    if (err != VIREO_OK) {
+        pthread_mutex_unlock(&db->state_mu);
+        return err;
+    }
 
     /* Collect existing _vireo_state partition IDs before sealing/checkpointing. */
     uint64_t *old_ids = NULL;
@@ -290,6 +342,7 @@ int vireo_state_compact(vireo_db *db, uint64_t *out_kept, uint64_t *out_reclaime
         old_ids = (uint64_t *)calloc(db->part_count, sizeof(uint64_t));
         if (!old_ids) {
             pthread_rwlock_unlock(&db->meta_rwlock);
+            pthread_mutex_unlock(&db->state_mu);
             return VIREO_ERR_NO_MEMORY;
         }
         for (size_t i = 0; i < db->part_count; i++) {
@@ -308,6 +361,7 @@ int vireo_state_compact(vireo_db *db, uint64_t *out_kept, uint64_t *out_reclaime
 
     if (old_n == 0) {
         free(old_ids);
+        pthread_mutex_unlock(&db->state_mu);
         return VIREO_OK;
     }
 
@@ -315,6 +369,7 @@ int vireo_state_compact(vireo_db *db, uint64_t *out_kept, uint64_t *out_reclaime
     err = state_list_impl(db, NULL, 0, 1, &live);
     if (err != VIREO_OK) {
         free(old_ids);
+        pthread_mutex_unlock(&db->state_mu);
         return err;
     }
 
@@ -322,16 +377,18 @@ int vireo_state_compact(vireo_db *db, uint64_t *out_kept, uint64_t *out_reclaime
     if (err != VIREO_OK) {
         (void)vireo_state_free_list(&live);
         free(old_ids);
+        pthread_mutex_unlock(&db->state_mu);
         return err;
     }
 
     /* Durably re-append all live entries into a fresh _vireo_state partition. */
     for (size_t i = live.count; i > 0; i--) {
         const vireo_state_entry_t *e = &live.entries[i - 1u];
-        err = vireo_state_put(db, e->key, e->value, NULL);
+        err = state_put_unlocked(db, e->key, e->value, NULL);
         if (err != VIREO_OK) {
             (void)vireo_state_free_list(&live);
             free(old_ids);
+            pthread_mutex_unlock(&db->state_mu);
             return err;
         }
     }
@@ -339,6 +396,7 @@ int vireo_state_compact(vireo_db *db, uint64_t *out_kept, uint64_t *out_reclaime
     if (err != VIREO_OK) {
         (void)vireo_state_free_list(&live);
         free(old_ids);
+        pthread_mutex_unlock(&db->state_mu);
         return err;
     }
 
@@ -354,6 +412,7 @@ int vireo_state_compact(vireo_db *db, uint64_t *out_kept, uint64_t *out_reclaime
         }
     }
     free(old_ids);
+    pthread_mutex_unlock(&db->state_mu);
     if (out_kept) *out_kept = kept;
     if (out_reclaimed_parts) *out_reclaimed_parts = reclaimed;
     return VIREO_OK;

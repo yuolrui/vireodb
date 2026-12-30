@@ -164,6 +164,7 @@ static void print_usage(const char *prog) {
         "  export <db_dir> [category|all] [limit]\n"
         "  sql <db_dir> <statement>\n"
         "  state-put <db_dir> <key> <value>\n"
+        "  state-cas <db_dir> <key> <value> <expected_seq>\n"
         "  state-get <db_dir> <key>\n"
         "  state-del <db_dir> <key>\n"
         "  state-list <db_dir> [prefix] [limit]\n"
@@ -175,9 +176,11 @@ static void print_usage(const char *prog) {
         "  ipc-recent <socket_path> [category|all] [limit]\n"
         "  ipc-sql <socket_path> <statement>\n"
         "  ipc-state-put <socket_path> <key> <value>\n"
+        "  ipc-state-cas <socket_path> <key> <value> <expected_seq>\n"
         "  ipc-state-get <socket_path> <key>\n"
         "  ipc-state-del <socket_path> <key>\n"
         "  ipc-state-list <socket_path> [prefix] [limit]\n"
+        "  ipc-state-compact <socket_path>\n"
         "  verify <db_dir>\n"
         "  verify-backup <backup_dir>\n"
         "  rebuild-index <db_dir> [part_id]\n"
@@ -930,6 +933,23 @@ int main(int argc, char **argv) {
         goto out;
     }
 
+    if (strcmp(cmd, "state-cas") == 0 && npos >= 5) {
+        uint64_t expected_seq = 0;
+        if (parse_u64_strict(pos[4], &expected_seq) != VIREO_OK) {
+            fprintf(stderr, "error: invalid expected_seq '%s'\n", pos[4]);
+            goto out;
+        }
+        vireo_db *db = NULL;
+        if (open_db(pos[1], 0u, &opts, &db) != VIREO_OK) goto out;
+        uint64_t seq = 0;
+        int err = vireo_state_put_if_seq(db, pos[2], pos[3], expected_seq, &seq);
+        vireo_close(db);
+        if (err != VIREO_OK) { fprintf(stderr, "error: vireo_state_put_if_seq: %s\n", vireo_strerror(err)); goto out; }
+        printf("{\"seq\":%llu}\n", (unsigned long long)seq);
+        rc = 0;
+        goto out;
+    }
+
     if (strcmp(cmd, "ipc-state-put") == 0 && npos >= 4) {
         uint64_t seq = 0;
         int err = vireo_ipc_client_state_put(pos[1], pos[2], pos[3], &seq);
@@ -977,6 +997,30 @@ int main(int argc, char **argv) {
             printf(",\"seq\":%llu,\"ts_ms\":%lld}\n", (unsigned long long)e->seq, (long long)e->ts_ms);
         }
         (void)vireo_state_free_list(&list);
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "ipc-state-cas") == 0 && npos >= 5) {
+        uint64_t expected_seq = 0;
+        if (parse_u64_strict(pos[4], &expected_seq) != VIREO_OK) {
+            fprintf(stderr, "error: invalid expected_seq '%s'\n", pos[4]);
+            goto out;
+        }
+        uint64_t seq = 0;
+        int err = vireo_ipc_client_state_cas_put(pos[1], pos[2], pos[3], expected_seq, &seq);
+        if (err != VIREO_OK) { fprintf(stderr, "error: vireo_ipc_client_state_cas_put(%s): %s\n", pos[1], vireo_strerror(err)); goto out; }
+        printf("{\"seq\":%llu}\n", (unsigned long long)seq);
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "ipc-state-compact") == 0 && npos >= 2) {
+        uint64_t kept = 0, reclaimed = 0;
+        int err = vireo_ipc_client_state_compact(pos[1], &kept, &reclaimed);
+        if (err != VIREO_OK) { fprintf(stderr, "error: vireo_ipc_client_state_compact(%s): %s\n", pos[1], vireo_strerror(err)); goto out; }
+        printf("{\"kept\":%llu,\"reclaimed_partitions\":%llu}\n",
+               (unsigned long long)kept, (unsigned long long)reclaimed);
         rc = 0;
         goto out;
     }

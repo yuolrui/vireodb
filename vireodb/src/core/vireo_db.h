@@ -69,6 +69,7 @@ struct vireo_db {
 
     pthread_rwlock_t meta_rwlock; /* protects parts[], meta, stats */
     pthread_mutex_t  write_mu;    /* serializes write path */
+    pthread_mutex_t  state_mu;    /* serializes _vireo_state CAS/put/del/compact (lock order: state_mu > write_mu > meta_rwlock) */
 
     vireo_part_slot_t **parts;
     size_t part_count;

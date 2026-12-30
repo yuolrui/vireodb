@@ -772,6 +772,18 @@ typedef struct vireo_state_list {
  */
 int vireo_state_put(vireo_db *db, const char *key, const char *value, uint64_t *out_seq);
 
+/**
+ * Optimistic compare-and-swap state update serialized under db->state_mu.
+ * When expected_seq == 0, succeeds only if key is absent or deleted.
+ * When expected_seq > 0, succeeds only if key's current live version seq matches.
+ * Returns VIREO_ERR_BAD_STATE on version mismatch.
+ */
+int vireo_state_put_if_seq(vireo_db *db,
+                           const char *key,
+                           const char *value,
+                           uint64_t expected_seq,
+                           uint64_t *out_seq);
+
 /** Retrieve the latest live version for key; returns VIREO_ERR_NOT_FOUND if absent or deleted. */
 int vireo_state_get(vireo_db *db, const char *key, vireo_state_entry_t *out);
 
@@ -847,9 +859,11 @@ int vireo_ipc_client_sql(const char *socket_path,
 int vireo_ipc_client_stats(const char *socket_path, vireo_stats_t *stats);
 int vireo_ipc_client_health(const char *socket_path, vireo_health_t *health);
 int vireo_ipc_client_state_put(const char *socket_path, const char *key, const char *value, uint64_t *out_seq);
+int vireo_ipc_client_state_cas_put(const char *socket_path, const char *key, const char *value, uint64_t expected_seq, uint64_t *out_seq);
 int vireo_ipc_client_state_get(const char *socket_path, const char *key, vireo_state_entry_t *out);
 int vireo_ipc_client_state_delete(const char *socket_path, const char *key, uint64_t *out_seq);
 int vireo_ipc_client_state_list(const char *socket_path, const char *prefix, uint32_t limit, vireo_state_list_t *out);
+int vireo_ipc_client_state_compact(const char *socket_path, uint64_t *out_kept, uint64_t *out_reclaimed_parts);
 
 /** Persistent keep-alive UDS IPC client connection (reuse across multiple RPCs). */
 typedef struct vireo_ipc_conn vireo_ipc_conn;
@@ -876,9 +890,11 @@ int vireo_ipc_conn_sql(vireo_ipc_conn *conn,
 int vireo_ipc_conn_stats(vireo_ipc_conn *conn, vireo_stats_t *stats);
 int vireo_ipc_conn_health(vireo_ipc_conn *conn, vireo_health_t *health);
 int vireo_ipc_conn_state_put(vireo_ipc_conn *conn, const char *key, const char *value, uint64_t *out_seq);
+int vireo_ipc_conn_state_cas_put(vireo_ipc_conn *conn, const char *key, const char *value, uint64_t expected_seq, uint64_t *out_seq);
 int vireo_ipc_conn_state_get(vireo_ipc_conn *conn, const char *key, vireo_state_entry_t *out);
 int vireo_ipc_conn_state_delete(vireo_ipc_conn *conn, const char *key, uint64_t *out_seq);
 int vireo_ipc_conn_state_list(vireo_ipc_conn *conn, const char *prefix, uint32_t limit, vireo_state_list_t *out);
+int vireo_ipc_conn_state_compact(vireo_ipc_conn *conn, uint64_t *out_kept, uint64_t *out_reclaimed_parts);
 
 #ifdef __cplusplus
 }

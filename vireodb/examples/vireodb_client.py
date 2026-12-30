@@ -21,6 +21,8 @@ OP_STATE_PUT = 10
 OP_STATE_GET = 11
 OP_STATE_DEL = 12
 OP_STATE_LIST = 13
+OP_STATE_COMPACT = 14
+OP_STATE_CAS_PUT = 15
 
 ER_FLAG_HAS_KV = 1
 
@@ -471,6 +473,24 @@ class VireoClient:
             out.append({"key": k or "", "value": v or "", "seq": seq, "ts_ms": ts_ms})
         return out
 
+    def state_cas_put(self, key: str, value: str, expected_seq: int) -> int | None:
+        """Optimistic CAS update. Returns new seq, or None on version mismatch (-17)."""
+        body = struct.pack("<Q", expected_seq) + _pack_str(key) + _pack_str(value)
+        status, extra = self._rpc(OP_STATE_CAS_PUT, body)
+        if status == -17:  # VIREO_ERR_BAD_STATE (version conflict)
+            return None
+        if status != 0:
+            raise RuntimeError(f"vireo state_cas_put error: {status}")
+        (seq,) = struct.unpack_from("<Q", extra, 0)
+        return seq
+
+    def state_compact(self) -> dict:
+        status, extra = self._rpc(OP_STATE_COMPACT)
+        if status != 0:
+            raise RuntimeError(f"vireo state_compact error: {status}")
+        kept, reclaimed = struct.unpack_from("<QQ", extra, 0)
+        return {"kept": kept, "reclaimed_partitions": reclaimed}
+
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
@@ -561,7 +581,15 @@ if __name__ == "__main__":
         kclient.state_delete("cfg:owner")
         assert kclient.state_get("cfg:owner") is None
         assert len(kclient.state_list("cfg:", limit=10)) == 1
+        assert kclient.state_cas_put("cfg:mode", "bad", 1) is None
+        s_cas = kclient.state_cas_put("cfg:mode", "strict-v2", s2)
+        assert s_cas is not None and s_cas > s2
+        assert kclient.state_cas_put("cfg:new", "created", 0) is not None
+        assert kclient.state_cas_put("cfg:new", "dup", 0) is None
+        comp = kclient.state_compact()
+        assert comp["kept"] == 2 and comp["reclaimed_partitions"] >= 1
+        assert kclient.state_get("cfg:mode")["value"] == "strict-v2"
         idle_sock = kclient._sock
         time.sleep(2.6)
         assert kclient.ping() == "0.3.0" and kclient._sock is idle_sock
-    print(f"[PASS] Python VIPC client (short + keep-alive + idle>2.5s + query/agg + kv + state) verified against vireodb {ver}")
+    print(f"[PASS] Python VIPC client (short + keep-alive + idle>2.5s + query/agg + kv + state/cas/compact) verified against vireodb {ver}")

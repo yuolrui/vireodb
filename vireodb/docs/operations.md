@@ -39,6 +39,7 @@ vireoctl recent <db_dir> [category|all] [limit]
 vireoctl [--redact] export <db_dir> [category|all] [limit]
 vireoctl [--redact] sql <db_dir> "<SELECT ... | INSERT ...>"
 vireoctl state-put <db_dir> <key> <value>
+vireoctl state-cas <db_dir> <key> <value> <expected_seq>
 vireoctl state-get <db_dir> <key>
 vireoctl state-del <db_dir> <key>
 vireoctl state-list <db_dir> [prefix] [limit]
@@ -53,9 +54,11 @@ vireoctl ipc-health <socket_path>
 vireoctl ipc-recent <socket_path> [category|all] [limit]
 vireoctl [--redact] ipc-sql <socket_path> "<SELECT ... | INSERT ...>"
 vireoctl ipc-state-put <socket_path> <key> <value>
+vireoctl ipc-state-cas <socket_path> <key> <value> <expected_seq>
 vireoctl ipc-state-get <socket_path> <key>
 vireoctl ipc-state-del <socket_path> <key>
 vireoctl ipc-state-list <socket_path> [prefix] [limit]
+vireoctl ipc-state-compact <socket_path>
 vireoctl verify <db_dir>
 vireoctl verify-backup <backup_dir>
 vireoctl rebuild-index <db_dir> [part_id]

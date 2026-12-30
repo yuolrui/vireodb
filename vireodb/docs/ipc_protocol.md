@@ -12,7 +12,7 @@ vireoctl serve /path/to/vireo_db /tmp/vireodb.sock
 
 ## 1. 帧格式（小端序 Little-Endian）
 
-服务端同时兼容**短连接**与**长连接复用（Keep-Alive）**：同一个 `AF_UNIX` 连接可连续发送多个请求帧，服务端仅在建连时执行一次 `SO_PEERCRED` 校验；客户端主动关闭（EOF）时服务端静默释放会话。服务端单次收发超时 2 秒、请求间**空闲保活上限 60 秒**（新帧未收到任何字节时 `EAGAIN` 继续等待并轮询停机标记；空闲超时、半包超时或 I/O 异常直接静默关闭，**不会**回发无主 `opcode=0` 错误帧），支持 `--max-clients <1..64>`（默认 `8`）限制并发会话数，并在收到停止信号时通过 `shutdown(fd, SHUT_RD)` 立即唤醒空闲长连接工作线程退出。C/Python/PHP 客户端均校验响应帧 `opcode` 与请求一致，并在长连接遇旧连接断开时关闭失效句柄（干净 EOF/断管自动重连重试一次）。C 客户端可使用 `vireo_ipc_connect` / `vireo_ipc_conn_{ping,insert,query_recent,stats,health,query,aggregate,sql,state_put,state_get,state_delete,state_list}` / `vireo_ipc_close`；Python/PHP 示例客户端均支持可选 `keep_alive` 模式、`insert()` 写入接口及追加式状态编辑接口 `state_*`。
+服务端同时兼容**短连接**与**长连接复用（Keep-Alive）**：同一个 `AF_UNIX` 连接可连续发送多个请求帧，服务端仅在建连时执行一次 `SO_PEERCRED` 校验；客户端主动关闭（EOF）时服务端静默释放会话。服务端单次收发超时 2 秒、请求间**空闲保活上限 60 秒**（新帧未收到任何字节时 `EAGAIN` 继续等待并轮询停机标记；空闲超时、半包超时或 I/O 异常直接静默关闭，**不会**回发无主 `opcode=0` 错误帧），支持 `--max-clients <1..64>`（默认 `8`）限制并发会话数，并在收到停止信号时通过 `shutdown(fd, SHUT_RD)` 立即唤醒空闲长连接工作线程退出。C/Python/PHP 客户端均校验响应帧 `opcode` 与请求一致，并在长连接遇旧连接断开时关闭失效句柄（干净 EOF/断管自动重连重试一次）。C 客户端可使用 `vireo_ipc_connect` / `vireo_ipc_conn_{ping,insert,query_recent,stats,health,query,aggregate,sql,state_put,state_cas_put,state_get,state_delete,state_list,state_compact}` / `vireo_ipc_close`；Python/PHP 示例客户端均支持可选 `keep_alive` 模式、`insert()` 写入接口及追加式状态编辑/CAS/在线压缩接口。
 
 | 偏移 | 类型 | 说明 |
 | --- | --- | --- |
@@ -44,6 +44,8 @@ vireoctl serve /path/to/vireo_db /tmp/vireodb.sock
 | `11` | `STATE_GET` | `str key` | `uint64 seq`, `int64 ts_ms`, `str key`, `str value`（不存在或已删除返回 `-3` `VIREO_ERR_NOT_FOUND`） |
 | `12` | `STATE_DEL` | `str key` | `uint64 seq`（追加 tombstone 删除标记） |
 | `13` | `STATE_LIST` | `uint32 limit`, `str prefix` | `uint32 count` + `count` 项 `(uint64 seq, int64 ts_ms, str key, str value)`（仅返回未删除的最新版本） |
+| `14` | `STATE_COMPACT` | 空 | `uint64 kept`, `uint64 reclaimed_partitions`（在线压缩 `_vireo_state`；开启哈希链时仅写入检查点，`reclaimed_partitions=0`） |
+| `15` | `STATE_CAS_PUT` | `uint64 expected_seq`, `str key`, `str value` | `uint64 seq`（`expected_seq==0` 要求键不存在或已删除；`>0` 要求当前版本 `seq` 匹配；冲突返回 `-17` `VIREO_ERR_BAD_STATE`） |
 
 ### `SQL` 参数编码（`param[i]`）
 

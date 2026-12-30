@@ -911,6 +911,15 @@ int vireo_internal_open(const char *path, const vireo_config_t *config, vireo_db
         free(db);
         return VIREO_ERR_INTERNAL;
     }
+    if (pthread_mutex_init(&db->state_mu, NULL) != 0) {
+        pthread_mutex_destroy(&db->write_mu);
+        pthread_rwlock_destroy(&db->meta_rwlock);
+        vireo_cache_destroy(&db->cache);
+        vireo_mem_destroy(&db->mem);
+        vireo_log_close_file(&db->logger);
+        free(db);
+        return VIREO_ERR_INTERNAL;
+    }
 
     int exists = vireo_os_file_exists(path);
     if (!exists && !(cfg.open_flags & VIREO_OPEN_CREATE)) {
@@ -1249,6 +1258,7 @@ fail:
         }
     }
     free(db->parts);
+    pthread_mutex_destroy(&db->state_mu);
     pthread_mutex_destroy(&db->write_mu);
     pthread_rwlock_destroy(&db->meta_rwlock);
     vireo_guard_zeroize(&db->cfg.encryption_key, sizeof(db->cfg.encryption_key));
@@ -1289,6 +1299,7 @@ int vireo_internal_close(vireo_db *db) {
     free(db->parts);
 
     vireo_os_lock_release(&db->flock);
+    pthread_mutex_destroy(&db->state_mu);
     pthread_mutex_destroy(&db->write_mu);
     pthread_rwlock_destroy(&db->meta_rwlock);
     vireo_guard_zeroize(&db->cfg.encryption_key, sizeof(db->cfg.encryption_key));

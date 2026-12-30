@@ -35,8 +35,9 @@ vireodb/
 │       ├── vireo_crypto.{h,c} # VireoGuard: ChaCha20 + HMAC-SHA256 (Encrypt-then-MAC)
 │       ├── vireo_sync.c       # VireoSync: .vsync 离线增量导出/校验/幂等导入
 │       ├── vireo_upgrade.c    # 升级兼容检查与元数据原子快照备份
-│       ├── vireo_ipc.c        # 本机受控 AF_UNIX IPC (权限 + SO_PEERCRED + 查询/聚合/SQL)
-│       └── vireo_sql.c        # 可选轻量参数化 SQL 子集模块 (单分类 SELECT/INSERT)
+│       ├── vireo_ipc.c        # 本机受控 AF_UNIX IPC (权限 + 多 UID + 查询/聚合/SQL/状态/CAS/在线压缩)
+│       ├── vireo_sql.c        # 可选轻量参数化 SQL 子集模块 (单分类 SELECT/INSERT)
+│       └── vireo_state.c      # 追加式版本化状态 KV (PUT/CAS/GET/DEL/LIST/COMPACT, 豁免日志过期)
 ├── tools/
 │   └── vireoctl.c             # CLI 运维、巡检、备份、同步、SQL 与 AF_UNIX serve 工具
 ├── vireodb.pc.in              # pkg-config 模板
