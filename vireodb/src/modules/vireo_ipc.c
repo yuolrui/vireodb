@@ -48,7 +48,10 @@ enum {
     IPC_OP_STATE_DEL     = 12,
     IPC_OP_STATE_LIST    = 13,
     IPC_OP_STATE_COMPACT = 14,
-    IPC_OP_STATE_CAS_PUT = 15
+    IPC_OP_STATE_CAS_PUT = 15,
+    IPC_OP_FLUSH         = 16,
+    IPC_OP_MAINT         = 17,
+    IPC_OP_BACKUP        = 18
 };
 
 #define IPC_MAX_SQL_PARAMS 128u
@@ -1370,6 +1373,38 @@ static int handle_client_frame(vireo_ipc_server *srv, int cfd) {
             }
             break;
         }
+        case IPC_OP_FLUSH: {
+            int force_sync = 1;
+            if (body && body_len >= 1u) force_sync = (body[0] != 0u) ? 1 : 0;
+            int serr = vireo_flush(srv->db, force_sync);
+            rep_err = send_status_reply(cfd, op, serr, NULL, 0);
+            break;
+        }
+        case IPC_OP_MAINT: {
+            int serr = vireo_run_maintenance(srv->db);
+            rep_err = send_status_reply(cfd, op, serr, NULL, 0);
+            break;
+        }
+        case IPC_OP_BACKUP: {
+            if (!body || body_len < 4u) {
+                rep_err = send_status_reply(cfd, op, VIREO_ERR_INVALID_ARG, NULL, 0);
+                break;
+            }
+            const uint8_t *p = body;
+            const uint8_t *end = body + body_len;
+            char *dest = NULL;
+            if (get_str(&p, end, &dest) != VIREO_OK || !dest || dest[0] == '\0') {
+                free(dest);
+                rep_err = send_status_reply(cfd, op, VIREO_ERR_INVALID_ARG, NULL, 0);
+                break;
+            }
+            int serr = (strlen(dest) >= VIREO_MAX_PATH_LEN)
+                     ? VIREO_ERR_TOO_LARGE
+                     : vireo_backup(srv->db, dest);
+            free(dest);
+            rep_err = send_status_reply(cfd, op, serr, NULL, 0);
+            break;
+        }
         default:
             rep_err = send_status_reply(cfd, op, VIREO_ERR_UNSUPPORTED, NULL, 0);
             break;
@@ -1806,6 +1841,36 @@ static int dial_uds(const char *socket_path, uint32_t timeout_ms, int *out_fd) {
     return VIREO_OK;
 }
 
+static int is_idempotent_op(uint16_t op) {
+    switch (op) {
+        case IPC_OP_PING:
+        case IPC_OP_QUERY_RECENT:
+        case IPC_OP_STATS:
+        case IPC_OP_HEALTH:
+        case IPC_OP_QUERY:
+        case IPC_OP_AGGREGATE:
+        case IPC_OP_STATE_GET:
+        case IPC_OP_STATE_LIST:
+        case IPC_OP_FLUSH:
+        case IPC_OP_MAINT:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static uint32_t op_default_timeout_ms(uint16_t op) {
+    switch (op) {
+        case IPC_OP_BACKUP:
+        case IPC_OP_STATE_COMPACT:
+        case IPC_OP_MAINT:
+        case IPC_OP_FLUSH:
+            return 30000u;
+        default:
+            return 2000u;
+    }
+}
+
 static int client_rpc(const char *socket_path,
                       uint16_t op,
                       const void *req_body,
@@ -1815,7 +1880,7 @@ static int client_rpc(const char *socket_path,
                       uint32_t *out_extra_len) {
     if (!socket_path || !out_status) return VIREO_ERR_INVALID_ARG;
     int fd = -1;
-    int err = dial_uds(socket_path, 2000u, &fd);
+    int err = dial_uds(socket_path, op_default_timeout_ms(op), &fd);
     if (err != VIREO_OK) return err;
     err = fd_rpc(fd, op, req_body, req_len, out_status, out_extra, out_extra_len, NULL);
     close(fd);
@@ -1843,8 +1908,8 @@ static int conn_or_path_rpc(vireo_ipc_conn *conn,
         if (err != VIREO_OK) {
             close(conn->fd);
             conn->fd = -1;
-            /* If the server cleanly closed an idle connection before replying, reconnect once. */
-            if (err == VIREO_ERR_IO && eof && conn->socket_path[0] != '\0') {
+            /* Auto-retry once on clean EOF only for idempotent RPCs to avoid duplicate writes. */
+            if (err == VIREO_ERR_IO && eof && is_idempotent_op(op) && conn->socket_path[0] != '\0') {
                 int nfd = -1;
                 if (dial_uds(conn->socket_path, conn->timeout_ms, &nfd) == VIREO_OK) {
                     conn->fd = nfd;
@@ -2574,4 +2639,67 @@ int vireo_ipc_conn_state_compact(vireo_ipc_conn *conn,
                                  uint64_t *out_reclaimed_parts) {
     if (!conn) return VIREO_ERR_INVALID_ARG;
     return state_compact_impl(conn, NULL, out_kept, out_reclaimed_parts);
+}
+
+static int simple_op_impl(vireo_ipc_conn *conn,
+                          const char *socket_path,
+                          uint16_t op,
+                          const uint8_t *req,
+                          uint32_t req_len) {
+    int status = 0;
+    uint8_t *extra = NULL;
+    uint32_t extra_len = 0;
+    int err = conn_or_path_rpc(conn, socket_path, op, req, req_len,
+                               &status, &extra, &extra_len);
+    free(extra);
+    if (err != VIREO_OK) return err;
+    return status;
+}
+
+int vireo_ipc_client_flush(const char *socket_path, int force_sync) {
+    if (!socket_path) return VIREO_ERR_INVALID_ARG;
+    uint8_t b = force_sync ? 1u : 0u;
+    return simple_op_impl(NULL, socket_path, IPC_OP_FLUSH, &b, 1u);
+}
+
+int vireo_ipc_conn_flush(vireo_ipc_conn *conn, int force_sync) {
+    if (!conn) return VIREO_ERR_INVALID_ARG;
+    uint8_t b = force_sync ? 1u : 0u;
+    return simple_op_impl(conn, NULL, IPC_OP_FLUSH, &b, 1u);
+}
+
+int vireo_ipc_client_maint(const char *socket_path) {
+    if (!socket_path) return VIREO_ERR_INVALID_ARG;
+    return simple_op_impl(NULL, socket_path, IPC_OP_MAINT, NULL, 0u);
+}
+
+int vireo_ipc_conn_maint(vireo_ipc_conn *conn) {
+    if (!conn) return VIREO_ERR_INVALID_ARG;
+    return simple_op_impl(conn, NULL, IPC_OP_MAINT, NULL, 0u);
+}
+
+static int backup_impl(vireo_ipc_conn *conn, const char *socket_path, const char *dest_dir) {
+    if (!dest_dir || dest_dir[0] == '\0') return VIREO_ERR_INVALID_ARG;
+    size_t dlen = strlen(dest_dir);
+    if (dlen >= VIREO_MAX_PATH_LEN) return VIREO_ERR_TOO_LARGE;
+    size_t cap = 4u + dlen;
+    uint8_t *req = (uint8_t *)malloc(cap);
+    if (!req) return VIREO_ERR_NO_MEMORY;
+    uint8_t *p = req;
+    int err = put_str(&p, req + cap, dest_dir);
+    if (err == VIREO_OK) {
+        err = simple_op_impl(conn, socket_path, IPC_OP_BACKUP, req, (uint32_t)(p - req));
+    }
+    free(req);
+    return err;
+}
+
+int vireo_ipc_client_backup(const char *socket_path, const char *dest_dir) {
+    if (!socket_path) return VIREO_ERR_INVALID_ARG;
+    return backup_impl(NULL, socket_path, dest_dir);
+}
+
+int vireo_ipc_conn_backup(vireo_ipc_conn *conn, const char *dest_dir) {
+    if (!conn) return VIREO_ERR_INVALID_ARG;
+    return backup_impl(conn, NULL, dest_dir);
 }

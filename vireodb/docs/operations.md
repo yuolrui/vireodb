@@ -59,6 +59,9 @@ vireoctl ipc-state-get <socket_path> <key>
 vireoctl ipc-state-del <socket_path> <key>
 vireoctl ipc-state-list <socket_path> [prefix] [limit]
 vireoctl ipc-state-compact <socket_path>
+vireoctl ipc-flush <socket_path>
+vireoctl ipc-maint <socket_path>
+vireoctl ipc-backup <socket_path> <dest_dir>
 vireoctl verify <db_dir>
 vireoctl verify-backup <backup_dir>
 vireoctl rebuild-index <db_dir> [part_id]

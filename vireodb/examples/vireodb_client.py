@@ -23,6 +23,9 @@ OP_STATE_DEL = 12
 OP_STATE_LIST = 13
 OP_STATE_COMPACT = 14
 OP_STATE_CAS_PUT = 15
+OP_FLUSH = 16
+OP_MAINT = 17
+OP_BACKUP = 18
 
 ER_FLAG_HAS_KV = 1
 
@@ -283,10 +286,16 @@ class VireoClient:
     def __exit__(self, _exc_type, _exc, _tb) -> None:
         self.close()
 
+    _IDEMPOTENT_OPS = frozenset({
+        OP_PING, OP_QUERY_RECENT, OP_QUERY, OP_AGGREGATE,
+        OP_STATE_GET, OP_STATE_LIST, OP_FLUSH, OP_MAINT,
+    })
+
     def _rpc(self, opcode: int, body: bytes = b"") -> tuple[int, bytes]:
         crc = zlib.crc32(body) & 0xFFFFFFFF if body else 0
         hdr = struct.pack("<IHHII", VIPC_MAGIC, VIPC_VERSION, opcode, len(body), crc)
         if self.keep_alive:
+            can_retry = opcode in self._IDEMPOTENT_OPS
             for attempt in range(2):
                 if self._sock is None:
                     self.connect()
@@ -303,7 +312,7 @@ class VireoClient:
                     break
                 except ConnectionError:
                     self.close()
-                    if attempt == 1:
+                    if not can_retry or attempt == 1:
                         raise
                 except Exception:
                     self.close()
@@ -491,6 +500,21 @@ class VireoClient:
         kept, reclaimed = struct.unpack_from("<QQ", extra, 0)
         return {"kept": kept, "reclaimed_partitions": reclaimed}
 
+    def flush(self, force_sync: bool = True) -> None:
+        status, _ = self._rpc(OP_FLUSH, struct.pack("<B", 1 if force_sync else 0))
+        if status != 0:
+            raise RuntimeError(f"vireo flush error: {status}")
+
+    def maint(self) -> None:
+        status, _ = self._rpc(OP_MAINT)
+        if status != 0:
+            raise RuntimeError(f"vireo maint error: {status}")
+
+    def backup(self, dest_dir: str) -> None:
+        status, _ = self._rpc(OP_BACKUP, _pack_str(dest_dir))
+        if status != 0:
+            raise RuntimeError(f"vireo backup error: {status}")
+
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
@@ -589,7 +613,9 @@ if __name__ == "__main__":
         comp = kclient.state_compact()
         assert comp["kept"] == 2 and comp["reclaimed_partitions"] >= 1
         assert kclient.state_get("cfg:mode")["value"] == "strict-v2"
+        kclient.flush(True)
+        kclient.maint()
         idle_sock = kclient._sock
         time.sleep(2.6)
         assert kclient.ping() == "0.3.0" and kclient._sock is idle_sock
-    print(f"[PASS] Python VIPC client (short + keep-alive + idle>2.5s + query/agg + kv + state/cas/compact) verified against vireodb {ver}")
+    print(f"[PASS] Python VIPC client (short + keep-alive + idle>2.5s + query/agg + kv + state/cas/compact + flush/maint) verified against vireodb {ver}")

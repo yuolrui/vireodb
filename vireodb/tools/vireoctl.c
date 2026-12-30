@@ -181,6 +181,9 @@ static void print_usage(const char *prog) {
         "  ipc-state-del <socket_path> <key>\n"
         "  ipc-state-list <socket_path> [prefix] [limit]\n"
         "  ipc-state-compact <socket_path>\n"
+        "  ipc-flush <socket_path>\n"
+        "  ipc-maint <socket_path>\n"
+        "  ipc-backup <socket_path> <dest_dir>\n"
         "  verify <db_dir>\n"
         "  verify-backup <backup_dir>\n"
         "  rebuild-index <db_dir> [part_id]\n"
@@ -1025,6 +1028,32 @@ int main(int argc, char **argv) {
         goto out;
     }
 
+    if (strcmp(cmd, "ipc-flush") == 0 && npos >= 2) {
+        int err = vireo_ipc_client_flush(pos[1], 1);
+        if (err != VIREO_OK) { fprintf(stderr, "error: vireo_ipc_client_flush(%s): %s\n", pos[1], vireo_strerror(err)); goto out; }
+        puts("{\"flushed\":true}");
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "ipc-maint") == 0 && npos >= 2) {
+        int err = vireo_ipc_client_maint(pos[1]);
+        if (err != VIREO_OK) { fprintf(stderr, "error: vireo_ipc_client_maint(%s): %s\n", pos[1], vireo_strerror(err)); goto out; }
+        puts("{\"maint\":true}");
+        rc = 0;
+        goto out;
+    }
+
+    if (strcmp(cmd, "ipc-backup") == 0 && npos >= 3) {
+        int err = vireo_ipc_client_backup(pos[1], pos[2]);
+        if (err != VIREO_OK) { fprintf(stderr, "error: vireo_ipc_client_backup(%s): %s\n", pos[1], vireo_strerror(err)); goto out; }
+        fputs("{\"backup_dir\":", stdout);
+        fprint_json_str(stdout, pos[2]);
+        puts("}");
+        rc = 0;
+        goto out;
+    }
+
     if (strcmp(cmd, "serve") == 0 && npos >= 3) {
         vireo_config_t cfg;
         vireo_config_init(&cfg);
@@ -1088,8 +1117,15 @@ int main(int argc, char **argv) {
         (void)sigaction(SIGHUP, &sa, NULL);
         (void)sigaction(SIGUSR1, &sa, NULL);
 
-        printf("listening=%s mode=%04o allowed_uid=%u max_clients=%u max_msg_bytes=%u sync_mode=%d\n",
-               pos[2], (unsigned)icfg.socket_mode, icfg.allowed_uid,
+        printf("listening=%s mode=%04o allowed_uids=", pos[2], (unsigned)icfg.socket_mode);
+        if (icfg.allowed_uid_count > 0) {
+            for (uint32_t i = 0; i < icfg.allowed_uid_count; i++) {
+                printf("%s%u", i ? "," : "", icfg.allowed_uids[i]);
+            }
+        } else {
+            printf("%u", icfg.allowed_uid);
+        }
+        printf(" max_clients=%u max_msg_bytes=%u sync_mode=%d\n",
                icfg.max_clients, icfg.max_msg_bytes, (int)cfg.sync_mode);
         fflush(stdout);
 

@@ -864,6 +864,9 @@ int vireo_ipc_client_state_get(const char *socket_path, const char *key, vireo_s
 int vireo_ipc_client_state_delete(const char *socket_path, const char *key, uint64_t *out_seq);
 int vireo_ipc_client_state_list(const char *socket_path, const char *prefix, uint32_t limit, vireo_state_list_t *out);
 int vireo_ipc_client_state_compact(const char *socket_path, uint64_t *out_kept, uint64_t *out_reclaimed_parts);
+int vireo_ipc_client_flush(const char *socket_path, int force_sync);
+int vireo_ipc_client_maint(const char *socket_path);
+int vireo_ipc_client_backup(const char *socket_path, const char *dest_dir);
 
 /** Persistent keep-alive UDS IPC client connection (reuse across multiple RPCs). */
 typedef struct vireo_ipc_conn vireo_ipc_conn;
@@ -895,6 +898,9 @@ int vireo_ipc_conn_state_get(vireo_ipc_conn *conn, const char *key, vireo_state_
 int vireo_ipc_conn_state_delete(vireo_ipc_conn *conn, const char *key, uint64_t *out_seq);
 int vireo_ipc_conn_state_list(vireo_ipc_conn *conn, const char *prefix, uint32_t limit, vireo_state_list_t *out);
 int vireo_ipc_conn_state_compact(vireo_ipc_conn *conn, uint64_t *out_kept, uint64_t *out_reclaimed_parts);
+int vireo_ipc_conn_flush(vireo_ipc_conn *conn, int force_sync);
+int vireo_ipc_conn_maint(vireo_ipc_conn *conn);
+int vireo_ipc_conn_backup(vireo_ipc_conn *conn, const char *dest_dir);
 
 #ifdef __cplusplus
 }

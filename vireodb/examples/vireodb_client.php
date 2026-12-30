@@ -34,6 +34,9 @@ class VireoClient
     private const OP_STATE_LIST = 13;
     private const OP_STATE_COMPACT = 14;
     private const OP_STATE_CAS_PUT = 15;
+    private const OP_FLUSH = 16;
+    private const OP_MAINT = 17;
+    private const OP_BACKUP = 18;
 
     private const ER_FLAG_HAS_KV = 1;
 
@@ -326,6 +329,30 @@ class VireoClient
         return ['kept' => $r['kept'], 'reclaimed_partitions' => $r['reclaimed']];
     }
 
+    public function flush(bool $forceSync = true): void
+    {
+        [$status] = $this->rpc(self::OP_FLUSH, pack('C', $forceSync ? 1 : 0));
+        if ($status !== 0) {
+            throw new RuntimeException("VireoDB flush error: {$status}");
+        }
+    }
+
+    public function maint(): void
+    {
+        [$status] = $this->rpc(self::OP_MAINT, '');
+        if ($status !== 0) {
+            throw new RuntimeException("VireoDB maint error: {$status}");
+        }
+    }
+
+    public function backup(string $destDir): void
+    {
+        [$status] = $this->rpc(self::OP_BACKUP, self::packStr($destDir));
+        if ($status !== 0) {
+            throw new RuntimeException("VireoDB backup error: {$status}");
+        }
+    }
+
     private static function packQuery(array $f, bool $includeKv): string
     {
         $flags = 0;
@@ -367,6 +394,11 @@ class VireoClient
         return $body;
     }
 
+    private const IDEMPOTENT_OPS = [
+        self::OP_PING, self::OP_QUERY_RECENT, self::OP_QUERY, self::OP_AGGREGATE,
+        self::OP_STATE_GET, self::OP_STATE_LIST, self::OP_FLUSH, self::OP_MAINT,
+    ];
+
     private function rpc(int $opcode, string $body): array
     {
         $len = strlen($body);
@@ -374,6 +406,7 @@ class VireoClient
         $frame = pack('VvvVV', self::MAGIC, self::VERSION, $opcode, $len, $crc) . $body;
 
         if ($this->keepAlive) {
+            $canRetry = in_array($opcode, self::IDEMPOTENT_OPS, true);
             for ($attempt = 0; $attempt < 2; $attempt++) {
                 $this->open();
                 $fp = $this->fp;
@@ -395,7 +428,7 @@ class VireoClient
                         strpos($e->getMessage(), 'Unexpected EOF') !== false ||
                         strpos($e->getMessage(), 'Failed to send') !== false
                     );
-                    if (!$isStale || $attempt === 1) {
+                    if (!$canRetry || !$isStale || $attempt === 1) {
                         throw $e;
                     }
                 }

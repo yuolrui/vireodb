@@ -2149,6 +2149,200 @@ static void test_state_cas_and_online_compact(void) {
     printf("[PASS] state CAS (create/match/conflict/tombstone) + concurrent compact race + online IPC compact\n");
 }
 
+static void test_ipc_online_ops(void) {
+    const char *dir = "/tmp/vireo_test_ipc_ops_db";
+    const char *bdir = "/tmp/vireo_test_ipc_ops_bak";
+    const char *nested = "/tmp/vireo_test_ipc_ops_db/nested_bak";
+    char sock[104];
+    snprintf(sock, sizeof(sock), "/tmp/vireo_test_ipc_ops.sock");
+    rm_tree(dir);
+    rm_tree(bdir);
+    unlink(sock);
+
+    vireo_config_t cfg;
+    vireo_config_init(&cfg);
+    cfg.open_flags = VIREO_OPEN_CREATE;
+    vireo_db *db = NULL;
+    assert(vireo_open(dir, &cfg, &db) == VIREO_OK);
+
+    vireo_ipc_config_t icfg;
+    memset(&icfg, 0, sizeof(icfg));
+    icfg.socket_mode = 0600u;
+    icfg.max_clients = 4u;
+    icfg.max_msg_bytes = 65536u;
+    icfg.restrict_uid = 1;
+    icfg.allowed_uid = (uint32_t)geteuid();
+    vireo_ipc_server *srv = NULL;
+    assert(vireo_ipc_server_start(db, sock, &icfg, &srv) == VIREO_OK);
+
+    vireo_ipc_conn *conn = NULL;
+    assert(vireo_ipc_connect(sock, 2000u, &conn) == VIREO_OK);
+    assert(vireo_ipc_conn_state_put(conn, "ops.k", "live_val", NULL) == VIREO_OK);
+    assert(vireo_ipc_conn_flush(conn, 1) == VIREO_OK);
+    assert(vireo_ipc_conn_maint(conn) == VIREO_OK);
+    assert(vireo_ipc_conn_backup(conn, nested) == VIREO_ERR_INVALID_ARG);
+    assert(vireo_ipc_conn_backup(conn, "/tmp/../tmp/bad") == VIREO_ERR_INVALID_ARG);
+    assert(vireo_ipc_conn_backup(conn, bdir) == VIREO_OK);
+    assert(vireo_ipc_close(conn) == VIREO_OK);
+
+    /* Short-connection helpers also work while server runs. */
+    assert(vireo_ipc_client_flush(sock, 0) == VIREO_OK);
+    assert(vireo_ipc_client_maint(sock) == VIREO_OK);
+    assert(vireo_ipc_client_backup(sock, "") == VIREO_ERR_INVALID_ARG);
+
+    /* Verify backup is standalone, readable, consistent, and contains committed state. */
+    vireo_config_t bcfg;
+    vireo_config_init(&bcfg);
+    bcfg.open_flags = VIREO_OPEN_READ_ONLY;
+    vireo_db *bdb = NULL;
+    assert(vireo_open(bdir, &bcfg, &bdb) == VIREO_OK);
+    uint64_t checked = 0, bad = 0;
+    assert(vireo_verify_integrity(bdb, 0, &checked, &bad) == VIREO_OK && bad == 0u);
+    vireo_state_entry_t ent;
+    assert(vireo_state_get(bdb, "ops.k", &ent) == VIREO_OK);
+    assert(strcmp(ent.value, "live_val") == 0);
+    (void)vireo_state_free_entry(&ent);
+    assert(vireo_close(bdb) == VIREO_OK);
+
+    assert(vireo_ipc_server_stop(srv) == VIREO_OK);
+    assert(vireo_close(db) == VIREO_OK);
+    unlink(sock);
+    rm_tree(dir);
+    rm_tree(bdir);
+    printf("[PASS] online IPC ops (flush, maint, backup, nested/traversal guards, standalone verify)\n");
+}
+
+typedef struct retry_mock_ctx {
+    int lfd;
+    int drop_first;
+    int total_requests;
+    int stop;
+} retry_mock_ctx_t;
+
+static void mock_put_u16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void mock_put_u32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static uint32_t mock_get_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint16_t mock_get_u16(const uint8_t *p) {
+    return (uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8);
+}
+
+static void *retry_mock_server(void *arg) {
+    retry_mock_ctx_t *ctx = (retry_mock_ctx_t *)arg;
+    while (!ctx->stop) {
+        int cfd = accept(ctx->lfd, NULL, NULL);
+        if (cfd < 0) break;
+        for (;;) {
+            uint8_t hdr[16];
+            size_t got = 0;
+            while (got < sizeof(hdr)) {
+                ssize_t n = recv(cfd, hdr + got, sizeof(hdr) - got, 0);
+                if (n <= 0) break;
+                got += (size_t)n;
+            }
+            if (got < sizeof(hdr)) break;
+            uint16_t op = mock_get_u16(hdr + 6);
+            uint32_t blen = mock_get_u32(hdr + 8);
+            if (blen > 0) {
+                uint8_t *buf = (uint8_t *)malloc(blen);
+                assert(buf != NULL);
+                size_t bg = 0;
+                while (bg < blen) {
+                    ssize_t n = recv(cfd, buf + bg, blen - bg, 0);
+                    if (n <= 0) break;
+                    bg += (size_t)n;
+                }
+                free(buf);
+                if (bg < blen) break;
+            }
+            ctx->total_requests++;
+            if (ctx->drop_first) {
+                ctx->drop_first = 0;
+                break; /* simulate clean EOF before reply */
+            }
+            /* Reply OK + "0.3.0" for PING (op=1) */
+            const uint8_t body[9] = { 0, 0, 0, 0, '0', '.', '3', '.', '0' };
+            uint8_t rhdr[16];
+            mock_put_u32(rhdr + 0, 0x43504956u);
+            mock_put_u16(rhdr + 4, 1u);
+            mock_put_u16(rhdr + 6, op);
+            mock_put_u32(rhdr + 8, (uint32_t)sizeof(body));
+            mock_put_u32(rhdr + 12, vireo_crc32(body, sizeof(body)));
+            (void)send(cfd, rhdr, sizeof(rhdr), 0);
+            (void)send(cfd, body, sizeof(body), 0);
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_ipc_idempotent_retry_guard(void) {
+    char sock[104];
+    snprintf(sock, sizeof(sock), "/tmp/vireo_retry_guard_%ld.sock", (long)getpid());
+    unlink(sock);
+
+    int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(lfd >= 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock);
+    assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    assert(listen(lfd, 8) == 0);
+
+    retry_mock_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.lfd = lfd;
+    ctx.drop_first = 1;
+    pthread_t th;
+    assert(pthread_create(&th, NULL, retry_mock_server, &ctx) == 0);
+
+    /* 1. Idempotent PING auto-retries once on clean EOF and succeeds (2 server hits). */
+    vireo_ipc_conn *conn = NULL;
+    assert(vireo_ipc_connect(sock, 2000u, &conn) == VIREO_OK);
+    char ver[32];
+    memset(ver, 0, sizeof(ver));
+    assert(vireo_ipc_conn_ping(conn, ver, sizeof(ver)) == VIREO_OK);
+    assert(strcmp(ver, "0.3.0") == 0);
+    assert(ctx.total_requests == 2);
+
+    /* 2. Non-idempotent INSERT must NOT auto-retry on EOF (only 1 hit, returns VIREO_ERR_IO). */
+    ctx.drop_first = 1;
+    ctx.total_requests = 0;
+    vireo_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.category = "audit";
+    rec.message = "once-only";
+    assert(vireo_ipc_conn_insert(conn, &rec, NULL) == VIREO_ERR_IO);
+    assert(ctx.total_requests == 1);
+
+    /* 3. Subsequent call on the same handle transparently dials a fresh socket and succeeds. */
+    memset(ver, 0, sizeof(ver));
+    assert(vireo_ipc_conn_ping(conn, ver, sizeof(ver)) == VIREO_OK);
+    assert(strcmp(ver, "0.3.0") == 0);
+    assert(vireo_ipc_close(conn) == VIREO_OK);
+
+    ctx.stop = 1;
+    shutdown(lfd, SHUT_RDWR);
+    close(lfd);
+    pthread_join(th, NULL);
+    unlink(sock);
+    printf("[PASS] IPC idempotent-only EOF retry (PING retries, INSERT never duplicates)\n");
+}
+
 int main(void) {
     test_version_and_errors();
     test_vireo_guard_aead();
@@ -2167,6 +2361,8 @@ int main(void) {
     test_ipc_idle_keepalive_and_no_op0();
     test_state_retention_and_compact();
     test_state_cas_and_online_compact();
+    test_ipc_online_ops();
+    test_ipc_idempotent_retry_guard();
     test_hardening_guards();
     printf("ALL STAGE 5 TESTS PASSED\n");
     return 0;
