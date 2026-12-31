@@ -13,6 +13,8 @@ VIPC_VERSION = 1
 OP_PING = 1
 OP_INSERT = 2
 OP_QUERY_RECENT = 3
+OP_STATS = 4
+OP_HEALTH = 5
 OP_QUERY = 6
 OP_AGGREGATE = 7
 OP_SQL = 8
@@ -287,7 +289,7 @@ class VireoClient:
         self.close()
 
     _IDEMPOTENT_OPS = frozenset({
-        OP_PING, OP_QUERY_RECENT, OP_QUERY, OP_AGGREGATE,
+        OP_PING, OP_QUERY_RECENT, OP_STATS, OP_HEALTH, OP_QUERY, OP_AGGREGATE,
         OP_STATE_GET, OP_STATE_LIST, OP_FLUSH, OP_MAINT,
     })
 
@@ -515,6 +517,50 @@ class VireoClient:
         if status != 0:
             raise RuntimeError(f"vireo backup error: {status}")
 
+    def stats(self) -> dict:
+        """Fetch vireo_stats_t (LP64 64-bit Linux layout, 240 bytes)."""
+        status, extra = self._rpc(OP_STATS)
+        if status != 0:
+            raise RuntimeError(f"vireo stats error: {status}")
+        if len(extra) != 240:
+            raise ValueError(f"unexpected vireo_stats_t size: {len(extra)}")
+        vals = struct.unpack("<11Q5I4x7Q3Q2I4Qi4x", extra)
+        names = (
+            "write_count", "write_bytes", "write_failures", "batch_commits", "fsync_count",
+            "query_count", "query_total_us", "scanned_records",
+            "cache_hits", "cache_misses", "cache_bytes_used",
+            "partition_count", "active_partitions", "sealed_partitions",
+            "archived_partitions", "pending_delete_partitions",
+            "total_data_bytes", "total_archive_bytes", "disk_free_bytes",
+            "wal_bytes", "wal_recovery_count", "corrupt_records",
+            "clock_rollback_warnings",
+            "memory_used_bytes", "memory_peak_bytes", "memory_limit_bytes",
+            "open_fds", "open_fd_limit",
+            "maint_runs", "maint_deleted_partitions", "maint_archived_partitions",
+            "last_seq", "read_only_degraded",
+        )
+        return dict(zip(names, vals))
+
+    def health(self) -> dict:
+        """Fetch vireo_health_t (284 bytes)."""
+        status, extra = self._rpc(OP_HEALTH)
+        if status != 0:
+            raise RuntimeError(f"vireo health error: {status}")
+        if len(extra) != 284:
+            raise ValueError(f"unexpected vireo_health_t size: {len(extra)}")
+        st, ro, df, dc, cr, di, ls = struct.unpack_from("<7i", extra, 0)
+        detail = extra[28:284].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        return {
+            "status": st,
+            "read_only": bool(ro),
+            "degraded_disk_full": bool(df),
+            "degraded_corrupt": bool(dc),
+            "degraded_clock_rollback": bool(cr),
+            "degraded_index": bool(di),
+            "lock_supported": bool(ls),
+            "detail": detail,
+        }
+
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
@@ -615,7 +661,11 @@ if __name__ == "__main__":
         assert kclient.state_get("cfg:mode")["value"] == "strict-v2"
         kclient.flush(True)
         kclient.maint()
+        st = kclient.stats()
+        hl = kclient.health()
+        assert st["write_count"] >= 4 and st["last_seq"] >= 4 and st["memory_limit_bytes"] > 0
+        assert hl["status"] == 0 and not hl["degraded_corrupt"], hl
         idle_sock = kclient._sock
         time.sleep(2.6)
         assert kclient.ping() == "0.3.0" and kclient._sock is idle_sock
-    print(f"[PASS] Python VIPC client (short + keep-alive + idle>2.5s + query/agg + kv + state/cas/compact + flush/maint) verified against vireodb {ver}")
+    print(f"[PASS] Python VIPC client (short + keep-alive + idle>2.5s + query/agg + kv + state/cas/compact + flush/maint + stats/health) verified against vireodb {ver}")

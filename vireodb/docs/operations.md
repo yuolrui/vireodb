@@ -45,7 +45,7 @@ vireoctl state-del <db_dir> <key>
 vireoctl state-list <db_dir> [prefix] [limit]
 vireoctl state-compact <db_dir>
 # _vireo_state 分类不受 retention_sec / archive_retention_sec 自动过期删除影响；可用 state-compact 安全压缩旧版本与 tombstone
-vireoctl [--socket-mode 0600] [--allow-uid <uid>]... [--max-msg-bytes <n>] [--max-clients <n>] [--max-mem-bytes <n>] [--max-open-fds <n>] [--sync-mode full|batch|buffer] [--log-file <path>] serve <db_dir> <socket_path>
+vireoctl [--socket-mode 0600] [--allow-uid <uid>]... [--max-msg-bytes <n>] [--max-clients <n>] [--max-mem-bytes <n>] [--max-open-fds <n>] [--sync-mode full|batch|buffer] [--retention-sec <sec>] [--archive-after-sec <sec>] [--archive-retention-sec <sec>] [--bg-maint-ms <ms>] [--partition-max-records <n>] [--hash-chain] [--log-file <path>] serve <db_dir> <socket_path>
 # --allow-uid 可重复指定最多 8 个 UID（例如 C 守护进程与 PHP-FPM 不同用户时）
 # 运行期向 vireoctl serve 发送 SIGHUP 可触发立即 fsync 刷盘，发送 SIGUSR1 可触发在线维护（归档与限速清理），均不中断服务
 vireoctl ping <socket_path>

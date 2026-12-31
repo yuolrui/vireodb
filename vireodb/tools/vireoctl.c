@@ -44,6 +44,12 @@ typedef struct cli_opts {
     int has_sync_mode;
     vireo_sync_mode_t sync_mode;
     const char *log_file;
+    uint64_t retention_sec;
+    uint64_t archive_after_sec;
+    uint64_t archive_retention_sec;
+    uint32_t bg_maint_interval_ms;
+    uint64_t partition_max_records;
+    int hash_chain;
 } cli_opts_t;
 
 static const char *part_state_name(vireo_part_state_t st) {
@@ -153,7 +159,13 @@ static void print_usage(const char *prog) {
         "  --max-mem-bytes <n>    Hard memory budget in bytes for serve (min 65536)\n"
         "  --max-open-fds <n>     Max open partition FDs for serve (min 4)\n"
         "  --sync-mode <mode>     Durability mode for serve: full|batch|buffer\n"
-        "  --log-file <path>      Optional rotating self-log file path for serve\n\n"
+        "  --log-file <path>      Optional rotating self-log file path for serve\n"
+        "  --retention-sec <sec>  Sealed partition retention seconds for serve (0 = never)\n"
+        "  --archive-after-sec <s> Archive sealed partitions after seconds (0 = disabled)\n"
+        "  --archive-retention-sec <s> Archived partition retention seconds (0 = never)\n"
+        "  --bg-maint-ms <ms>     Background maintenance interval ms for serve (0 = manual)\n"
+        "  --partition-max-records <n> Roll partition after N records for serve\n"
+        "  --hash-chain           Enable SHA-256 tamper-evident hash chain for serve\n\n"
         "Commands:\n"
         "  version\n"
         "  info <db_dir>\n"
@@ -541,6 +553,34 @@ static int parse_args(int argc, char **argv, cli_opts_t *opts, char **pos, int *
             opts->has_sync_mode = 1;
         } else if (strcmp(argv[i], "--log-file") == 0 && i + 1 < argc) {
             opts->log_file = argv[++i];
+        } else if (strcmp(argv[i], "--retention-sec") == 0 && i + 1 < argc) {
+            if (parse_u64_strict(argv[++i], &opts->retention_sec) != VIREO_OK) {
+                fprintf(stderr, "error: invalid --retention-sec value\n");
+                return VIREO_ERR_INVALID_ARG;
+            }
+        } else if (strcmp(argv[i], "--archive-after-sec") == 0 && i + 1 < argc) {
+            if (parse_u64_strict(argv[++i], &opts->archive_after_sec) != VIREO_OK) {
+                fprintf(stderr, "error: invalid --archive-after-sec value\n");
+                return VIREO_ERR_INVALID_ARG;
+            }
+        } else if (strcmp(argv[i], "--archive-retention-sec") == 0 && i + 1 < argc) {
+            if (parse_u64_strict(argv[++i], &opts->archive_retention_sec) != VIREO_OK) {
+                fprintf(stderr, "error: invalid --archive-retention-sec value\n");
+                return VIREO_ERR_INVALID_ARG;
+            }
+        } else if (strcmp(argv[i], "--bg-maint-ms") == 0 && i + 1 < argc) {
+            if (parse_u32_strict(argv[++i], &opts->bg_maint_interval_ms) != VIREO_OK) {
+                fprintf(stderr, "error: invalid --bg-maint-ms value\n");
+                return VIREO_ERR_INVALID_ARG;
+            }
+        } else if (strcmp(argv[i], "--partition-max-records") == 0 && i + 1 < argc) {
+            if (parse_u64_strict(argv[++i], &opts->partition_max_records) != VIREO_OK ||
+                opts->partition_max_records < 1ull) {
+                fprintf(stderr, "error: --partition-max-records must be >= 1\n");
+                return VIREO_ERR_INVALID_ARG;
+            }
+        } else if (strcmp(argv[i], "--hash-chain") == 0) {
+            opts->hash_chain = 1;
         } else if (strncmp(argv[i], "--", 2) == 0) {
             fprintf(stderr, "error: unknown or incomplete option %s\n", argv[i]);
             return VIREO_ERR_INVALID_ARG;
@@ -1063,6 +1103,12 @@ int main(int argc, char **argv) {
         if (opts.max_open_fds > 0) cfg.max_open_fds = opts.max_open_fds;
         if (opts.has_sync_mode) cfg.sync_mode = opts.sync_mode;
         if (opts.log_file) cfg.log_file_path = opts.log_file;
+        if (opts.retention_sec > 0) cfg.retention_sec = opts.retention_sec;
+        if (opts.archive_after_sec > 0) cfg.archive_after_sec = opts.archive_after_sec;
+        if (opts.archive_retention_sec > 0) cfg.archive_retention_sec = opts.archive_retention_sec;
+        if (opts.bg_maint_interval_ms > 0) cfg.bg_maint_interval_ms = opts.bg_maint_interval_ms;
+        if (opts.partition_max_records > 0) cfg.partition_max_records = opts.partition_max_records;
+        if (opts.hash_chain) cfg.open_flags |= VIREO_OPEN_HASH_CHAIN;
         if (opts.has_key) {
             cfg.open_flags |= VIREO_OPEN_ENCRYPTED;
             cfg.has_encryption_key = 1;
@@ -1125,8 +1171,10 @@ int main(int argc, char **argv) {
         } else {
             printf("%u", icfg.allowed_uid);
         }
-        printf(" max_clients=%u max_msg_bytes=%u sync_mode=%d\n",
-               icfg.max_clients, icfg.max_msg_bytes, (int)cfg.sync_mode);
+        printf(" max_clients=%u max_msg_bytes=%u sync_mode=%d hash_chain=%d retention_sec=%llu archive_after_sec=%llu bg_maint_ms=%u\n",
+               icfg.max_clients, icfg.max_msg_bytes, (int)cfg.sync_mode,
+               opts.hash_chain, (unsigned long long)cfg.retention_sec,
+               (unsigned long long)cfg.archive_after_sec, cfg.bg_maint_interval_ms);
         fflush(stdout);
 
         while (!g_serve_stop) {

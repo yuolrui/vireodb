@@ -24,6 +24,8 @@ class VireoClient
     private const OP_PING = 1;
     private const OP_INSERT = 2;
     private const OP_QUERY_RECENT = 3;
+    private const OP_STATS = 4;
+    private const OP_HEALTH = 5;
     private const OP_QUERY = 6;
     private const OP_AGGREGATE = 7;
     private const OP_SQL = 8;
@@ -353,6 +355,53 @@ class VireoClient
         }
     }
 
+    /** Fetch vireo_stats_t (LP64 64-bit Linux layout, 240 bytes). */
+    public function stats(): array
+    {
+        [$status, $extra] = $this->rpc(self::OP_STATS, '');
+        if ($status !== 0) {
+            throw new RuntimeException("VireoDB stats error: {$status}");
+        }
+        if (strlen($extra) !== 240) {
+            throw new RuntimeException('Unexpected vireo_stats_t size: ' . strlen($extra));
+        }
+        return unpack(
+            'Pwrite_count/Pwrite_bytes/Pwrite_failures/Pbatch_commits/Pfsync_count/' .
+            'Pquery_count/Pquery_total_us/Pscanned_records/' .
+            'Pcache_hits/Pcache_misses/Pcache_bytes_used/' .
+            'Vpartition_count/Vactive_partitions/Vsealed_partitions/' .
+            'Varchived_partitions/Vpending_delete_partitions/x4/' .
+            'Ptotal_data_bytes/Ptotal_archive_bytes/Pdisk_free_bytes/' .
+            'Pwal_bytes/Pwal_recovery_count/Pcorrupt_records/Pclock_rollback_warnings/' .
+            'Pmemory_used_bytes/Pmemory_peak_bytes/Pmemory_limit_bytes/' .
+            'Vopen_fds/Vopen_fd_limit/' .
+            'Pmaint_runs/Pmaint_deleted_partitions/Pmaint_archived_partitions/' .
+            'Plast_seq/lread_only_degraded',
+            $extra
+        );
+    }
+
+    /** Fetch vireo_health_t (284 bytes). */
+    public function health(): array
+    {
+        [$status, $extra] = $this->rpc(self::OP_HEALTH, '');
+        if ($status !== 0) {
+            throw new RuntimeException("VireoDB health error: {$status}");
+        }
+        if (strlen($extra) !== 284) {
+            throw new RuntimeException('Unexpected vireo_health_t size: ' . strlen($extra));
+        }
+        $h = unpack(
+            'lstatus/lread_only/ldegraded_disk_full/ldegraded_corrupt/' .
+            'ldegraded_clock_rollback/ldegraded_index/llock_supported',
+            $extra
+        );
+        $rawDetail = substr($extra, 28, 256);
+        $nul = strpos($rawDetail, "\0");
+        $h['detail'] = $nul === false ? $rawDetail : substr($rawDetail, 0, $nul);
+        return $h;
+    }
+
     private static function packQuery(array $f, bool $includeKv): string
     {
         $flags = 0;
@@ -395,8 +444,9 @@ class VireoClient
     }
 
     private const IDEMPOTENT_OPS = [
-        self::OP_PING, self::OP_QUERY_RECENT, self::OP_QUERY, self::OP_AGGREGATE,
-        self::OP_STATE_GET, self::OP_STATE_LIST, self::OP_FLUSH, self::OP_MAINT,
+        self::OP_PING, self::OP_QUERY_RECENT, self::OP_STATS, self::OP_HEALTH,
+        self::OP_QUERY, self::OP_AGGREGATE, self::OP_STATE_GET, self::OP_STATE_LIST,
+        self::OP_FLUSH, self::OP_MAINT,
     ];
 
     private function rpc(int $opcode, string $body): array
