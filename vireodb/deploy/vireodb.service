@@ -4,6 +4,11 @@ After=local-fs.target
 
 [Service]
 Type=simple
+# Optional lifecycle/security flags:
+#   --allow-uid <uid> (repeatable up to 8) --hash-chain
+#   --retention-sec <sec> --archive-after-sec <sec> --archive-retention-sec <sec>
+#   --bg-maint-ms <ms> --partition-max-records <n> --sync-mode full|batch|buffer
+#   --key-file /etc/vireodb/db.key --key-id 1
 ExecStart=/usr/local/bin/vireoctl --socket-mode 0600 serve /var/lib/vireodb /run/vireodb/vireodb.sock
 RuntimeDirectory=vireodb
 RuntimeDirectoryMode=0700
@@ -12,6 +17,7 @@ StateDirectoryMode=0700
 Restart=on-failure
 RestartSec=2
 ExecReload=/bin/kill -HUP $MAINPID
+# Trigger online archive/retention maintenance with: kill -USR1 $MAINPID
 KillSignal=SIGTERM
 TimeoutStopSec=10
 

@@ -10,13 +10,16 @@ DB_DIR=/var/lib/vireodb
 SOCK_DIR=/var/run/vireodb
 SOCK_PATH=/var/run/vireodb/vireodb.sock
 SOCK_MODE=0600
+# Optional flags (e.g. "--hash-chain --retention-sec 604800 --archive-after-sec 86400 --bg-maint-ms 60000")
+EXTRA_ARGS=""
 
 start_service() {
     mkdir -p "$DB_DIR" "$SOCK_DIR"
     chmod 0700 "$DB_DIR" "$SOCK_DIR"
 
     procd_open_instance vireodb
-    procd_set_param command "$PROG" --socket-mode "$SOCK_MODE" serve "$DB_DIR" "$SOCK_PATH"
+    # shellcheck disable=SC2086
+    procd_set_param command "$PROG" --socket-mode "$SOCK_MODE" $EXTRA_ARGS serve "$DB_DIR" "$SOCK_PATH"
     procd_set_param respawn 3600 5 5
     procd_set_param term_timeout 10
     procd_set_param stdout 1

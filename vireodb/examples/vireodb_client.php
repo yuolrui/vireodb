@@ -449,11 +449,18 @@ class VireoClient
         self::OP_FLUSH, self::OP_MAINT,
     ];
 
+    private const SLOW_OPS = [
+        self::OP_FLUSH, self::OP_MAINT, self::OP_STATE_COMPACT, self::OP_BACKUP,
+    ];
+
     private function rpc(int $opcode, string $body): array
     {
         $len = strlen($body);
         $crc = $len > 0 ? (crc32($body) & 0xFFFFFFFF) : 0;
         $frame = pack('VvvVV', self::MAGIC, self::VERSION, $opcode, $len, $crc) . $body;
+        $effTimeout = in_array($opcode, self::SLOW_OPS, true) ? max($this->timeout, 30.0) : $this->timeout;
+        $effSec = (int)$effTimeout;
+        $effUsec = (int)(($effTimeout - $effSec) * 1000000);
 
         if ($this->keepAlive) {
             $canRetry = in_array($opcode, self::IDEMPOTENT_OPS, true);
@@ -461,6 +468,9 @@ class VireoClient
                 $this->open();
                 $fp = $this->fp;
                 try {
+                    if ($effTimeout !== $this->timeout) {
+                        stream_set_timeout($fp, $effSec, $effUsec);
+                    }
                     self::writeAll($fp, $frame);
                     $repHdr = self::readExact($fp, 16);
                     $hdr = unpack('Vmagic/vver/vop/Vlen/Vcrc', $repHdr);
@@ -470,6 +480,11 @@ class VireoClient
                     $repBody = $hdr['len'] > 0 ? self::readExact($fp, $hdr['len']) : '';
                     if ($hdr['len'] > 0 && ((crc32($repBody) & 0xFFFFFFFF) !== $hdr['crc'])) {
                         throw new RuntimeException('VIPC response CRC32 mismatch');
+                    }
+                    if ($effTimeout !== $this->timeout) {
+                        $sec = (int)$this->timeout;
+                        $usec = (int)(($this->timeout - $sec) * 1000000);
+                        stream_set_timeout($fp, $sec, $usec);
                     }
                     break;
                 } catch (Throwable $e) {
@@ -484,13 +499,11 @@ class VireoClient
                 }
             }
         } else {
-            $fp = @stream_socket_client('unix://' . $this->socketPath, $errno, $errstr, $this->timeout);
+            $fp = @stream_socket_client('unix://' . $this->socketPath, $errno, $errstr, $effTimeout);
             if ($fp === false) {
                 throw new RuntimeException("Cannot connect to {$this->socketPath}: {$errstr} ({$errno})");
             }
-            $sec = (int)$this->timeout;
-            $usec = (int)(($this->timeout - $sec) * 1000000);
-            stream_set_timeout($fp, $sec, $usec);
+            stream_set_timeout($fp, $effSec, $effUsec);
 
             try {
                 self::writeAll($fp, $frame);

@@ -32,6 +32,7 @@ typedef struct cli_opts {
     int has_sign_key;
     vireo_key_t sign_key;
     int redact;
+    int json;
     uint32_t socket_mode;
     int has_allow_uid;
     uint32_t allow_uid;
@@ -152,6 +153,7 @@ static void print_usage(const char *prog) {
         "  --sign-key-file <path> 32-byte raw or 64-char hex HMAC key file (for sync-*)\n"
         "  --sign-key-id <id>     HMAC signing key ID (uint32, for sync-*)\n"
         "  --redact               Mask sensitive fields (IP/user/session/request) on export/sql\n"
+        "  --json                 Output JSON for info/stats/health/partitions/ipc-stats/ipc-health\n"
         "  --socket-mode <octal>  AF_UNIX socket mode for serve (default 0600)\n"
         "  --allow-uid <uid>      Allowed peer UID for serve (repeatable up to 8; default: euid)\n"
         "  --max-msg-bytes <n>    Max IPC frame payload bytes for serve (default 65536)\n"
@@ -378,7 +380,41 @@ static void print_record_jsonl(const vireo_record_t *r, int redact) {
     puts("}");
 }
 
-static void print_stats(const vireo_stats_t *st) {
+static void print_stats(const vireo_stats_t *st, int as_json) {
+    if (as_json) {
+        printf("{\"write_count\":%llu,\"write_bytes\":%llu,\"write_failures\":%llu,"
+               "\"batch_commits\":%llu,\"fsync_count\":%llu,\"query_count\":%llu,"
+               "\"query_total_us\":%llu,\"scanned_records\":%llu,\"cache_hits\":%llu,"
+               "\"cache_misses\":%llu,\"cache_bytes_used\":%llu,"
+               "\"partition_count\":%u,\"active_partitions\":%u,\"sealed_partitions\":%u,"
+               "\"archived_partitions\":%u,\"pending_delete_partitions\":%u,"
+               "\"total_data_bytes\":%llu,\"total_archive_bytes\":%llu,\"disk_free_bytes\":%llu,"
+               "\"wal_bytes\":%llu,\"wal_recovery_count\":%llu,\"corrupt_records\":%llu,"
+               "\"clock_rollback_warnings\":%llu,\"memory_used_bytes\":%zu,"
+               "\"memory_peak_bytes\":%zu,\"memory_limit_bytes\":%zu,"
+               "\"open_fds\":%u,\"open_fd_limit\":%u,\"maint_runs\":%llu,"
+               "\"maint_deleted_partitions\":%llu,\"maint_archived_partitions\":%llu,"
+               "\"last_seq\":%llu,\"read_only_degraded\":%s}\n",
+               (unsigned long long)st->write_count, (unsigned long long)st->write_bytes,
+               (unsigned long long)st->write_failures, (unsigned long long)st->batch_commits,
+               (unsigned long long)st->fsync_count, (unsigned long long)st->query_count,
+               (unsigned long long)st->query_total_us, (unsigned long long)st->scanned_records,
+               (unsigned long long)st->cache_hits, (unsigned long long)st->cache_misses,
+               (unsigned long long)st->cache_bytes_used,
+               st->partition_count, st->active_partitions, st->sealed_partitions,
+               st->archived_partitions, st->pending_delete_partitions,
+               (unsigned long long)st->total_data_bytes, (unsigned long long)st->total_archive_bytes,
+               (unsigned long long)st->disk_free_bytes, (unsigned long long)st->wal_bytes,
+               (unsigned long long)st->wal_recovery_count, (unsigned long long)st->corrupt_records,
+               (unsigned long long)st->clock_rollback_warnings, st->memory_used_bytes,
+               st->memory_peak_bytes, st->memory_limit_bytes,
+               st->open_fds, st->open_fd_limit, (unsigned long long)st->maint_runs,
+               (unsigned long long)st->maint_deleted_partitions,
+               (unsigned long long)st->maint_archived_partitions,
+               (unsigned long long)st->last_seq,
+               st->read_only_degraded ? "true" : "false");
+        return;
+    }
     printf("writes=%llu bytes=%llu failures=%llu queries=%llu corrupt=%llu\n"
            "partitions=%u (active=%u sealed=%u archived=%u pending_del=%u)\n"
            "data_bytes=%llu archive_bytes=%llu wal_bytes=%llu free_disk=%llu\n"
@@ -394,7 +430,23 @@ static void print_stats(const vireo_stats_t *st) {
            (unsigned long long)st->last_seq);
 }
 
-static void print_health(const vireo_health_t *h) {
+static void print_health(const vireo_health_t *h, int as_json) {
+    if (as_json) {
+        printf("{\"status\":\"%s\",\"status_code\":%d,\"read_only\":%s,"
+               "\"degraded_disk_full\":%s,\"degraded_corrupt\":%s,"
+               "\"degraded_clock_rollback\":%s,\"degraded_index\":%s,"
+               "\"lock_supported\":%s,\"detail\":",
+               health_name(h->status), (int)h->status,
+               h->read_only ? "true" : "false",
+               h->degraded_disk_full ? "true" : "false",
+               h->degraded_corrupt ? "true" : "false",
+               h->degraded_clock_rollback ? "true" : "false",
+               h->degraded_index ? "true" : "false",
+               h->lock_supported ? "true" : "false");
+        fprint_json_str(stdout, h->detail);
+        puts("}");
+        return;
+    }
     printf("status=%s read_only=%d disk_full=%d corrupt=%d clock_rollback=%d "
            "index_degraded=%d lock_supported=%d\ndetail=%s\n",
            health_name(h->status), h->read_only, h->degraded_disk_full,
@@ -489,6 +541,8 @@ static int parse_args(int argc, char **argv, cli_opts_t *opts, char **pos, int *
             got_sign_key_id = 1;
         } else if (strcmp(argv[i], "--redact") == 0) {
             opts->redact = 1;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            opts->json = 1;
         } else if (strcmp(argv[i], "--socket-mode") == 0 && i + 1 < argc) {
             const char *ms = argv[++i];
             if (!ms[0]) {
@@ -660,14 +714,30 @@ int main(int argc, char **argv) {
             fprintf(stderr, "error: vireo_check_upgrade: %s\n", vireo_strerror(err));
             goto out;
         }
-        printf("db_format=%u lib_format=%u compatible=%d needs_migration=%d "
-               "encrypted=%d key_id=%u partitions=%u corrupt_manifests=%u total_bytes=%llu\n"
-               "detail=%s\n",
-               rep.db_format_version, rep.lib_format_version,
-               rep.compatible, rep.needs_migration,
-               rep.is_encrypted, rep.enc_key_id,
-               rep.partition_count, rep.corrupt_manifests,
-               (unsigned long long)rep.total_bytes, rep.detail);
+        if (opts.json) {
+            printf("{\"db_format_version\":%u,\"lib_format_version\":%u,"
+                   "\"compatible\":%s,\"needs_migration\":%s,"
+                   "\"is_encrypted\":%s,\"enc_key_id\":%u,"
+                   "\"partition_count\":%u,\"corrupt_manifests\":%u,"
+                   "\"total_bytes\":%llu,\"detail\":",
+                   rep.db_format_version, rep.lib_format_version,
+                   rep.compatible ? "true" : "false",
+                   rep.needs_migration ? "true" : "false",
+                   rep.is_encrypted ? "true" : "false",
+                   rep.enc_key_id, rep.partition_count, rep.corrupt_manifests,
+                   (unsigned long long)rep.total_bytes);
+            fprint_json_str(stdout, rep.detail);
+            puts("}");
+        } else {
+            printf("db_format=%u lib_format=%u compatible=%d needs_migration=%d "
+                   "encrypted=%d key_id=%u partitions=%u corrupt_manifests=%u total_bytes=%llu\n"
+                   "detail=%s\n",
+                   rep.db_format_version, rep.lib_format_version,
+                   rep.compatible, rep.needs_migration,
+                   rep.is_encrypted, rep.enc_key_id,
+                   rep.partition_count, rep.corrupt_manifests,
+                   (unsigned long long)rep.total_bytes, rep.detail);
+        }
         rc = 0;
         goto out;
     }
@@ -679,7 +749,7 @@ int main(int argc, char **argv) {
         int err = vireo_get_stats(db, &st);
         vireo_close(db);
         if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); goto out; }
-        print_stats(&st);
+        print_stats(&st, opts.json);
         rc = 0;
         goto out;
     }
@@ -691,7 +761,7 @@ int main(int argc, char **argv) {
         int err = vireo_get_health(db, &h);
         vireo_close(db);
         if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); goto out; }
-        print_health(&h);
+        print_health(&h, opts.json);
         rc = h.status == VIREO_HEALTH_CRITICAL ? 2 : 0;
         goto out;
     }
@@ -705,6 +775,32 @@ int main(int argc, char **argv) {
         vireo_close(db);
         if (err != VIREO_OK) { fprintf(stderr, "error: %s\n", vireo_strerror(err)); goto out; }
         size_t shown = cnt < 256 ? cnt : 256;
+        if (opts.json) {
+            printf("{\"total\":%zu,\"partitions\":[", cnt);
+            for (size_t i = 0; i < shown; i++) {
+                const vireo_partition_info_t *p = &parts[i];
+                if (i > 0) fputc(',', stdout);
+                printf("{\"id\":%llu,\"category\":", (unsigned long long)p->id);
+                fprint_json_str(stdout, p->category);
+                printf(",\"state\":\"%s\",\"record_count\":%llu,\"min_seq\":%llu,"
+                       "\"max_seq\":%llu,\"physical_bytes\":%llu,\"logical_bytes\":%llu,"
+                       "\"data_crc32\":%u,\"has_index\":%s,\"index_corrupt\":%s,"
+                       "\"is_archived\":%s,\"corrupt_records\":%llu}",
+                       part_state_name(p->state),
+                       (unsigned long long)p->record_count,
+                       (unsigned long long)p->min_seq, (unsigned long long)p->max_seq,
+                       (unsigned long long)p->physical_bytes,
+                       (unsigned long long)p->logical_bytes,
+                       p->data_crc32,
+                       p->has_index ? "true" : "false",
+                       p->index_corrupt ? "true" : "false",
+                       p->is_archived ? "true" : "false",
+                       (unsigned long long)p->corrupt_records);
+            }
+            puts("]}");
+            rc = 0;
+            goto out;
+        }
         if (cnt > shown) {
             printf("total=%zu (showing %zu)\n", cnt, shown);
         } else {
@@ -850,7 +946,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "error: vireo_ipc_client_stats(%s): %s\n", pos[1], vireo_strerror(err));
             goto out;
         }
-        print_stats(&st);
+        print_stats(&st, opts.json);
         rc = 0;
         goto out;
     }
@@ -862,7 +958,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "error: vireo_ipc_client_health(%s): %s\n", pos[1], vireo_strerror(err));
             goto out;
         }
-        print_health(&h);
+        print_health(&h, opts.json);
         rc = h.status == VIREO_HEALTH_CRITICAL ? 2 : 0;
         goto out;
     }

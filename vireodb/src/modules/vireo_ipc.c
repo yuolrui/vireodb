@@ -1887,6 +1887,14 @@ static int client_rpc(const char *socket_path,
     return err;
 }
 
+static void set_sock_timeout_ms(int fd, uint32_t timeout_ms) {
+    struct timeval tv;
+    tv.tv_sec = (time_t)(timeout_ms / 1000u);
+    tv.tv_usec = (suseconds_t)((timeout_ms % 1000u) * 1000u);
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
 static int conn_or_path_rpc(vireo_ipc_conn *conn,
                             const char *socket_path,
                             uint16_t op,
@@ -1896,12 +1904,16 @@ static int conn_or_path_rpc(vireo_ipc_conn *conn,
                             uint8_t **out_extra,
                             uint32_t *out_extra_len) {
     if (conn) {
+        uint32_t op_to = op_default_timeout_ms(op);
+        uint32_t eff_to = (op_to > 2000u && op_to > conn->timeout_ms) ? op_to : conn->timeout_ms;
         if (conn->fd < 0) {
             if (conn->socket_path[0] == '\0') return VIREO_ERR_BAD_STATE;
             int nfd = -1;
-            int derr = dial_uds(conn->socket_path, conn->timeout_ms, &nfd);
+            int derr = dial_uds(conn->socket_path, eff_to, &nfd);
             if (derr != VIREO_OK) return derr;
             conn->fd = nfd;
+        } else if (eff_to > conn->timeout_ms) {
+            set_sock_timeout_ms(conn->fd, eff_to);
         }
         int eof = 0;
         int err = fd_rpc(conn->fd, op, req_body, req_len, out_status, out_extra, out_extra_len, &eof);
@@ -1911,15 +1923,19 @@ static int conn_or_path_rpc(vireo_ipc_conn *conn,
             /* Auto-retry once on clean EOF only for idempotent RPCs to avoid duplicate writes. */
             if (err == VIREO_ERR_IO && eof && is_idempotent_op(op) && conn->socket_path[0] != '\0') {
                 int nfd = -1;
-                if (dial_uds(conn->socket_path, conn->timeout_ms, &nfd) == VIREO_OK) {
+                if (dial_uds(conn->socket_path, eff_to, &nfd) == VIREO_OK) {
                     conn->fd = nfd;
                     err = fd_rpc(conn->fd, op, req_body, req_len, out_status, out_extra, out_extra_len, NULL);
                     if (err != VIREO_OK) {
                         close(conn->fd);
                         conn->fd = -1;
+                    } else if (eff_to > conn->timeout_ms) {
+                        set_sock_timeout_ms(conn->fd, conn->timeout_ms);
                     }
                 }
             }
+        } else if (eff_to > conn->timeout_ms && conn->fd >= 0) {
+            set_sock_timeout_ms(conn->fd, conn->timeout_ms);
         }
         return err;
     }

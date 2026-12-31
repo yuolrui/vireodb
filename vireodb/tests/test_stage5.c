@@ -2216,6 +2216,7 @@ typedef struct retry_mock_ctx {
     int lfd;
     int drop_first;
     int total_requests;
+    int delay_ms;
     int stop;
 } retry_mock_ctx_t;
 
@@ -2269,20 +2270,24 @@ static void *retry_mock_server(void *arg) {
                 if (bg < blen) break;
             }
             ctx->total_requests++;
+            if (ctx->delay_ms > 0) {
+                vireo_os_sleep_ms((uint32_t)ctx->delay_ms);
+            }
             if (ctx->drop_first) {
                 ctx->drop_first = 0;
                 break; /* simulate clean EOF before reply */
             }
-            /* Reply OK + "0.3.0" for PING (op=1) */
-            const uint8_t body[9] = { 0, 0, 0, 0, '0', '.', '3', '.', '0' };
+            /* Reply OK (+ "0.3.0" for PING op=1) */
+            uint8_t body[9] = { 0, 0, 0, 0, '0', '.', '3', '.', '0' };
+            uint32_t blen_rep = (op == 1u) ? 9u : 4u;
             uint8_t rhdr[16];
             mock_put_u32(rhdr + 0, 0x43504956u);
             mock_put_u16(rhdr + 4, 1u);
             mock_put_u16(rhdr + 6, op);
-            mock_put_u32(rhdr + 8, (uint32_t)sizeof(body));
-            mock_put_u32(rhdr + 12, vireo_crc32(body, sizeof(body)));
+            mock_put_u32(rhdr + 8, blen_rep);
+            mock_put_u32(rhdr + 12, vireo_crc32(body, blen_rep));
             (void)send(cfd, rhdr, sizeof(rhdr), 0);
-            (void)send(cfd, body, sizeof(body), 0);
+            (void)send(cfd, body, blen_rep, 0);
         }
         close(cfd);
     }
@@ -2335,12 +2340,23 @@ static void test_ipc_idempotent_retry_guard(void) {
     assert(strcmp(ver, "0.3.0") == 0);
     assert(vireo_ipc_close(conn) == VIREO_OK);
 
+    /* 4. Slow-op timeout elevation & restoration on keep-alive connection. */
+    ctx.drop_first = 0;
+    ctx.delay_ms = 350;
+    vireo_ipc_conn *sconn = NULL;
+    assert(vireo_ipc_connect(sock, 200u, &sconn) == VIREO_OK);
+    /* FLUSH elevates timeout to 30s, so 350ms server delay succeeds. */
+    assert(vireo_ipc_conn_flush(sconn, 1) == VIREO_OK);
+    /* Original 200ms timeout must be restored, so 350ms PING times out. */
+    assert(vireo_ipc_conn_ping(sconn, ver, sizeof(ver)) != VIREO_OK);
+    assert(vireo_ipc_close(sconn) == VIREO_OK);
+
     ctx.stop = 1;
     shutdown(lfd, SHUT_RDWR);
     close(lfd);
     pthread_join(th, NULL);
     unlink(sock);
-    printf("[PASS] IPC idempotent-only EOF retry (PING retries, INSERT never duplicates)\n");
+    printf("[PASS] IPC idempotent-only EOF retry + keep-alive slow-op timeout elevation/restore\n");
 }
 
 int main(void) {

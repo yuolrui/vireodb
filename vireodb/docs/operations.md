@@ -31,10 +31,10 @@ CC=aarch64-linux-gnu-gcc AR=aarch64-linux-gnu-ar make all
 
 ```bash
 vireoctl version
-vireoctl info <db_dir>
-vireoctl stats <db_dir>
-vireoctl health <db_dir>
-vireoctl partitions <db_dir>
+vireoctl [--json] info <db_dir>
+vireoctl [--json] stats <db_dir>
+vireoctl [--json] health <db_dir>
+vireoctl [--json] partitions <db_dir>
 vireoctl recent <db_dir> [category|all] [limit]
 vireoctl [--redact] export <db_dir> [category|all] [limit]
 vireoctl [--redact] sql <db_dir> "<SELECT ... | INSERT ...>"
@@ -49,8 +49,8 @@ vireoctl [--socket-mode 0600] [--allow-uid <uid>]... [--max-msg-bytes <n>] [--ma
 # --allow-uid 可重复指定最多 8 个 UID（例如 C 守护进程与 PHP-FPM 不同用户时）
 # 运行期向 vireoctl serve 发送 SIGHUP 可触发立即 fsync 刷盘，发送 SIGUSR1 可触发在线维护（归档与限速清理），均不中断服务
 vireoctl ping <socket_path>
-vireoctl ipc-stats <socket_path>
-vireoctl ipc-health <socket_path>
+vireoctl [--json] ipc-stats <socket_path>
+vireoctl [--json] ipc-health <socket_path>
 vireoctl ipc-recent <socket_path> [category|all] [limit]
 vireoctl [--redact] ipc-sql <socket_path> "<SELECT ... | INSERT ...>"
 vireoctl ipc-state-put <socket_path> <key> <value>

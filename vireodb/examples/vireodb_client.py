@@ -293,9 +293,14 @@ class VireoClient:
         OP_STATE_GET, OP_STATE_LIST, OP_FLUSH, OP_MAINT,
     })
 
+    _SLOW_OPS = frozenset({
+        OP_FLUSH, OP_MAINT, OP_STATE_COMPACT, OP_BACKUP,
+    })
+
     def _rpc(self, opcode: int, body: bytes = b"") -> tuple[int, bytes]:
         crc = zlib.crc32(body) & 0xFFFFFFFF if body else 0
         hdr = struct.pack("<IHHII", VIPC_MAGIC, VIPC_VERSION, opcode, len(body), crc)
+        eff_timeout = max(self.timeout, 30.0) if opcode in self._SLOW_OPS else self.timeout
         if self.keep_alive:
             can_retry = opcode in self._IDEMPOTENT_OPS
             for attempt in range(2):
@@ -303,6 +308,8 @@ class VireoClient:
                     self.connect()
                 s = self._sock
                 try:
+                    if eff_timeout != self.timeout:
+                        s.settimeout(eff_timeout)
                     s.sendall(hdr + body)
                     rep_hdr = _recv_exact(s, 16)
                     magic, ver, rep_op, rep_len, rep_crc = struct.unpack("<IHHII", rep_hdr)
@@ -311,6 +318,8 @@ class VireoClient:
                     rep_body = _recv_exact(s, rep_len) if rep_len > 0 else b""
                     if rep_len > 0 and (zlib.crc32(rep_body) & 0xFFFFFFFF) != rep_crc:
                         raise ValueError("VIPC response CRC32 mismatch")
+                    if eff_timeout != self.timeout:
+                        s.settimeout(self.timeout)
                     break
                 except ConnectionError:
                     self.close()
@@ -321,7 +330,7 @@ class VireoClient:
                     raise
         else:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(self.timeout)
+                s.settimeout(eff_timeout)
                 s.connect(self.socket_path)
                 s.sendall(hdr + body)
                 rep_hdr = _recv_exact(s, 16)
